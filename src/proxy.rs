@@ -13,8 +13,8 @@
 
 use crate::http::{Http, Target};
 use crate::logger::{Entry, LogSender, local_time, now_ms};
-use std::io::{Read, Write};
-use std::net::TcpStream;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
 
 /// Status line sent back to a client after a successful CONNECT.
 pub use crate::http::CONNECT_OK;
@@ -31,11 +31,14 @@ const MAX_REQUEST_BUFFER: usize = 1 << 20;
 /// Each thread blocks on `read`/`write` for its own socket, so a slow client
 /// can never stall another. (Milestone 2 swaps this for a non-blocking event
 /// loop, but keeps the same per-connection mental model.)
-pub fn handle_client(mut stream: TcpStream, log_tx: LogSender) -> std::io::Result<()> {
+pub async fn handle_client(
+    mut stream: TcpStream,
+    log_tx: LogSender,
+) -> std::io::Result<()> {
     let client = peer_label(&stream)?;
 
     // 1. Read + parse the inbound request.
-    let request = match read_request(&mut stream)? {
+    let request = match read_request(&mut stream).await? {
         Some(req) => req,
         None => return Ok(()), // client connected but sent nothing usable
     };
@@ -54,14 +57,14 @@ pub fn handle_client(mut stream: TcpStream, log_tx: LogSender) -> std::io::Resul
         // CONNECT: dial the TLS port. Everything after we ACK is opaque TLS.
         let target = request.target.clone();
         let port = target.effective_port(true);
-        connect_to(&target, port)?
+        connect_to(&target, port).await?
     } else {
         // Direct: send the rebuilt request to the origin.
         let target = request.target.clone();
         let port = target.effective_port(false);
-        let mut origin = connect_to(&target, port)?;
+        let mut origin = connect_to(&target, port).await?;
         let req_bytes = build_inbound_request(&request);
-        origin.write_all(&req_bytes)?;
+        origin.write_all(&req_bytes).await?;
         origin
     };
 
@@ -70,8 +73,8 @@ pub fn handle_client(mut stream: TcpStream, log_tx: LogSender) -> std::io::Resul
     let path = request_path(&request);
 
     // 3 + 4. Split each socket into read/write halves, relay both directions on
-    //    their own threads, then build telemetry and tear down.
-    let relay_status = relay_streams(stream, outbound, is_connect);
+    //    their own async tasks, then build telemetry and tear down.
+    let relay_status = relay_streams(stream, outbound, is_connect).await;
 
     let entry = Entry {
         timestamp_ms: now_ms(),
@@ -98,44 +101,60 @@ struct RelayResult {
 
 /// Split both sockets and relay: origin→client and client→origin.
 ///
-/// origin→client runs on the calling thread; for a CONNECT tunnel we also spawn
-/// client→origin on a helper thread (so a slow client can't stall the TLS
+/// origin→client runs on an async task; for a CONNECT tunnel we also spawn
+/// client→origin on a second async task (so a slow client can't stall the TLS
 /// stream). For a direct request we only relay origin→client (the request was
 /// already sent before this call). Returns a [`RelayResult`] summarizing the run
 /// for telemetry.
-fn relay_streams(client: TcpStream, origin: TcpStream, is_connect: bool) -> RelayResult {
-    // Split each socket into read/write halves so each direction can own its
-    // own handle without a borrow escaping into a thread. A single TCP socket
-    // allows simultaneous read and write on that handle.
-    let origin_read = origin.try_clone().unwrap();
-    let origin_write = origin.try_clone().unwrap();
-    let client_read = client.try_clone().unwrap();
-    let mut client_write = client.try_clone().unwrap();
+async fn relay_streams(
+    client: TcpStream,
+    origin: TcpStream,
+    is_connect: bool,
+) -> RelayResult {
+    // Split each socket into owned read/write halves so each direction can own
+    // its own handle without a borrow escaping into a task. A single TCP socket
+    // allows simultaneous read and write on those halves.
+    let (origin_read, origin_write) = origin.into_split();
+    let (client_read, mut client_write) = client.into_split();
+    // We keep these half-handles alive until the relay tasks finish, then drop
+    // them so the socket closes cleanly once the last relay handle is gone
+    // (this is the graceful teardown).
 
     // For CONNECT, tell the client the tunnel is open *before* we hand the
-    // client write-half to the relay thread. Without this ACK the client will
+    // client write-half to the relay task. Without this ACK the client will
     // never begin the TLS handshake.
     if is_connect {
-        if let Err(e) = client_write.write_all(CONNECT_OK) {
+        if let Err(e) = client_write.write_all(CONNECT_OK).await {
             eprintln!("failed to send CONNECT_OK: {e}");
             return RelayResult { bytes_out: 0, status: 0 };
         }
+        let _ = client_write.flush().await;
     }
 
-    // origin → client, on a dedicated thread.
-    let origin_handle = std::thread::spawn(move || relay_b_to_a(origin_read, client_write));
-    let mut bytes_out = 0;
-    let mut status = 0;
-    if let Ok(result) = origin_handle.join() {
-        (bytes_out, status) = result;
-    }
+    // origin → client, on a dedicated async task.
+    let origin_task = tokio::spawn(async move { relay_b_to_a(origin_read, client_write).await });
 
     // client → origin, only for CONNECT tunnels (the full request was already
     // sent to the origin for direct requests).
-    if is_connect {
-        let client_handle = std::thread::spawn(move || relay_a_to_b(client_read, origin_write));
-        let _ = client_handle.join();
+    let client_task = if is_connect {
+        Some(tokio::spawn(async move { relay_a_to_b(client_read, origin_write).await }))
+    } else {
+        None
+    };
+
+    // Wait for both relay directions. `join!` is used via `.await` on the joined
+    // tasks; once both finish, every local half-handle falls out of scope here,
+    // closing the sockets — the graceful teardown.
+    let origin_result = origin_task.await;
+    if let Some(client_task) = client_task {
+        let _ = client_task.await;
     }
+
+    // Propagate any relay panic as an error; otherwise summarize the run.
+    let (bytes_out, status) = match origin_result {
+        Ok(result) => result,
+        Err(_) => (0, 0),
+    };
 
     RelayResult { bytes_out, status }
 }
@@ -144,17 +163,21 @@ fn relay_streams(client: TcpStream, origin: TcpStream, is_connect: bool) -> Rela
 ///
 /// Returns `(bytes_out, status)` where `status` is only meaningful for plaintext
 /// HTTP responses (0 for TLS).
-fn relay_b_to_a(
-    mut from: TcpStream,
-    mut to: TcpStream,
-) -> (u64, u16) {
+async fn relay_b_to_a<R, W>(
+    mut from: R,
+    mut to: W,
+) -> (u64, u16)
+where
+    R: tokio::io::AsyncRead + std::marker::Unpin,
+    W: tokio::io::AsyncWrite + std::marker::Unpin,
+{
     let mut buf = [0u8; 8192];
     let mut bytes_out: u64 = 0;
     let mut status_out: u16 = 0;
     let mut saw_first = false;
 
     loop {
-        match from.read(&mut buf) {
+        match from.read(&mut buf).await {
             Ok(0) => break, // the source closed; done
             Ok(n) => {
                 if !saw_first {
@@ -164,7 +187,7 @@ fn relay_b_to_a(
                     saw_first = true;
                 }
                 bytes_out += n as u64;
-                if to.write_all(&buf[..n]).is_err() {
+                if to.write_all(&buf[..n]).await.is_err() {
                     break; // destination closed or errored; stop
                 }
             }
@@ -176,15 +199,19 @@ fn relay_b_to_a(
 
 /// Stream `a -> b` bytes from `a` into `b` until `a` closes, returning the total
 /// number of bytes written. Both sockets are owned for their entire lifetime.
-fn relay_a_to_b(mut a: TcpStream, mut b: TcpStream) -> u64 {
+async fn relay_a_to_b<R, W>(mut a: R, mut b: W) -> u64
+where
+    R: tokio::io::AsyncRead + std::marker::Unpin,
+    W: tokio::io::AsyncWrite + std::marker::Unpin,
+{
     let mut buf = [0u8; 8192];
     let mut sent: u64 = 0;
     loop {
-        match a.read(&mut buf) {
+        match a.read(&mut buf).await {
             Ok(0) => return sent,
             Ok(n) => {
                 sent += n as u64;
-                if b.write_all(&buf[..n]).is_err() {
+                if b.write_all(&buf[..n]).await.is_err() {
                     return sent; // b closed or errored
                 }
             }
@@ -194,12 +221,12 @@ fn relay_a_to_b(mut a: TcpStream, mut b: TcpStream) -> u64 {
 }
 
 /// Read from the client until a complete request is available.
-fn read_request(stream: &mut TcpStream) -> std::io::Result<Option<Http>> {
+async fn read_request(stream: &mut TcpStream) -> std::io::Result<Option<Http>> {
     let mut buffer = Vec::with_capacity(4096);
     let mut chunk = [0u8; 4096];
 
     loop {
-        match stream.read(&mut chunk) {
+        match stream.read(&mut chunk).await {
             Ok(0) => return Ok(None), // EOF before a usable request
             Ok(n) => {
                 buffer.extend_from_slice(&chunk[..n]);
@@ -220,9 +247,9 @@ fn read_request(stream: &mut TcpStream) -> std::io::Result<Option<Http>> {
 }
 
 /// Connect to a resolved `host:port`.
-fn connect_to(target: &Target, port: u16) -> std::io::Result<TcpStream> {
+async fn connect_to(target: &Target, port: u16) -> std::io::Result<TcpStream> {
     let addr = format!("{}:{}", target.host, port);
-    TcpStream::connect(addr)
+    TcpStream::connect(addr).await
 }
 
 /// Build the bytes to send to the origin: request line + headers + body.
@@ -336,5 +363,43 @@ mod tests {
     fn connect_authority_form_drops_port() {
         let r = req_line("jdools.com:443");
         assert_eq!(request_path(&r), "jdools.com");
+    }
+
+    // --- Milestone 2: async relay unit tests -----------------------------
+    // These use an in-memory duplex pipe so they exercise the async relay
+    // logic without opening any real sockets.
+
+    /// Drive `relay_a_to_b` on its own task while feeding the given bytes into
+    /// `a`, then return everything that came out the other end.
+    #[tokio::test]
+    async fn relay_a_to_b_streams_bytes() {
+        let (mut a, mut b) = tokio::io::duplex(4096);
+        let data = b"hello from the relay";
+        let handle = tokio::spawn(async move {
+            relay_a_to_b(a, b).await
+        });
+        a.write_all(data).await.unwrap();
+        drop(a);
+        let sent = handle.await.expect("relay task panicked");
+        assert_eq!(sent, data.len() as u64);
+    }
+
+    /// `relay_b_to_a` should read from `from`, write to `to`, and report the
+    /// HTTP status parsed from the first chunk.
+    #[tokio::test]
+    async fn relay_b_to_a_reads_writes_and_parses_status() {
+        let (mut from, mut to) = tokio::io::duplex(4096);
+        let response = b"HTTP/1.1 200 OK\r\n\r\n";
+        let payload = b"<html></html>";
+        let combined = [response.as_slice(), payload.as_slice()].concat();
+
+        let handle = tokio::spawn(async move { relay_b_to_a(from, to).await });
+
+        to.write_all(&combined).await.unwrap();
+        drop(to);
+
+        let (bytes_out, status) = handle.await.expect("relay task panicked");
+        assert_eq!(status, 200);
+        assert_eq!(bytes_out, combined.len() as u64);
     }
 }

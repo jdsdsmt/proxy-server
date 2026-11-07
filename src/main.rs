@@ -13,8 +13,6 @@ mod http;
 mod logger;
 mod proxy;
 
-use std::net::TcpListener;
-
 /// Runtime configuration for the proxy server.
 struct Config {
     host: String,
@@ -65,7 +63,8 @@ fn parse_args() -> Result<Config, String> {
     Ok(Config { host, port, log })
 }
 
-fn main() {
+#[tokio::main]
+async fn main() {
     let cfg = match parse_args() {
         Ok(cfg) => cfg,
         Err(e) => {
@@ -82,7 +81,7 @@ fn main() {
     );
     println!("Point your browser's HTTP proxy at it and load a http:// site.\n");
 
-    let listener = match TcpListener::bind((cfg.host.as_str(), cfg.port)) {
+    let listener = match tokio::net::TcpListener::bind((cfg.host.as_str(), cfg.port)).await {
         Ok(listener) => listener,
         Err(e) => {
             eprintln!("failed to bind {}:{}: {e}", cfg.host, cfg.port);
@@ -90,14 +89,15 @@ fn main() {
         }
     };
 
-    // One OS thread per accepted client connection (Milestone 2 upgrades this to
-    // a non-blocking event loop).
-    for stream in listener.incoming() {
-        match stream {
-            Ok(stream) => {
+    // Milestone 2: a single tokio event loop accepts each connection and spawns
+    // an async task for it, so any number of connections run concurrently on a
+    // handful of OS threads (no per-connection OS thread).
+    loop {
+        match listener.accept().await {
+            Ok((stream, _remote)) => {
                 let tx = log_tx.clone();
-                std::thread::spawn(move || {
-                    if let Err(e) = proxy::handle_client(stream, tx) {
+                tokio::spawn(async move {
+                    if let Err(e) = proxy::handle_client(stream, tx).await {
                         eprintln!("connection error: {e}");
                     }
                 });
