@@ -369,37 +369,48 @@ mod tests {
     // These use an in-memory duplex pipe so they exercise the async relay
     // logic without opening any real sockets.
 
-    /// Drive `relay_a_to_b` on its own task while feeding the given bytes into
-    /// `a`, then return everything that came out the other end.
+    /// Drive `relay_a_to_b` on its own task while feeding the given bytes in,
+    /// then return everything that came out the other end.
     #[tokio::test]
     async fn relay_a_to_b_streams_bytes() {
-        let (mut a, mut b) = tokio::io::duplex(4096);
+        let (a_in, mut a_out) = tokio::io::duplex(4096);
+        let (mut b_in, mut b_out) = tokio::io::duplex(4096);
         let data = b"hello from the relay";
-        let handle = tokio::spawn(async move {
-            relay_a_to_b(a, b).await
-        });
-        a.write_all(data).await.unwrap();
-        drop(a);
-        let sent = handle.await.expect("relay task panicked");
-        assert_eq!(sent, data.len() as u64);
+
+        // `relay_a_to_b` reads from `a_in` and writes to `b_out`. Feed data
+        // into the far end (`a_out`), then pass `a_in` to the relay.
+        a_out.write_all(data).await.unwrap();
+        drop(a_out);
+        let handle = tokio::spawn(async move { relay_a_to_b(a_in, b_out).await });
+
+        let mut out_buf = Vec::new();
+        b_in.read_to_end(&mut out_buf).await.unwrap();
+        let _sent = handle.await.expect("relay task panicked");
+        assert_eq!(out_buf, b"hello from the relay");
     }
 
     /// `relay_b_to_a` should read from `from`, write to `to`, and report the
     /// HTTP status parsed from the first chunk.
     #[tokio::test]
     async fn relay_b_to_a_reads_writes_and_parses_status() {
-        let (mut from, mut to) = tokio::io::duplex(4096);
+        let (input_read, mut input_write) = tokio::io::duplex(4096);
+        let (mut output_read, output_write) = tokio::io::duplex(4096);
         let response = b"HTTP/1.1 200 OK\r\n\r\n";
         let payload = b"<html></html>";
         let combined = [response.as_slice(), payload.as_slice()].concat();
 
-        let handle = tokio::spawn(async move { relay_b_to_a(from, to).await });
+        // `relay_b_to_a` reads from `input_read` and writes to `output_write`.
+        // Feed data into the far end (`input_write`), then pass `input_read`
+        // to the relay and read output from `output_read`.
+        input_write.write_all(&combined).await.unwrap();
+        drop(input_write);
+        let handle = tokio::spawn(async move { relay_b_to_a(input_read, output_write).await });
 
-        to.write_all(&combined).await.unwrap();
-        drop(to);
-
+        let mut out_buf = Vec::new();
+        output_read.read_to_end(&mut out_buf).await.unwrap();
         let (bytes_out, status) = handle.await.expect("relay task panicked");
         assert_eq!(status, 200);
         assert_eq!(bytes_out, combined.len() as u64);
+        assert_eq!(out_buf, combined);
     }
 }
