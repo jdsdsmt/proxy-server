@@ -1,44 +1,42 @@
 //! A dedicated logger thread.
 //!
-//! Every proxy connection owns its own OS thread, so writing telemetry directly
-//! to stdout or a file from each thread would race and interleave garbage.
-//! Instead, each thread pushes an [`Entry`] onto a single channel; one logger
-//! thread drains it and serializes all output. This keeps connection threads
-//! free of blocking I/O — an important property once we stress-test with
-//! thousands of connections.
+//! Proxy connections run across concurrent async tasks, so writing directly to
+//! stdout or a file from each task would race and interleave output. Instead,
+//! each task pushes an [`Entry`] onto a single channel, and one logger thread
+//! drains it and writes everything in order. This keeps connection tasks free
+//! of blocking disk I/O under high concurrency.
 
 use std::io::Write;
 use std::sync::mpsc::{Receiver, Sender};
+use std::thread::JoinHandle;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// A single, structured log record describing one proxied request.
+/// A structured log record describing one proxied request.
 ///
-/// These fields map directly to the "Logging accuracy" evaluation criterion in
-/// the project spec: timestamps, target hosts, ports, bytes transferred, and
-/// status codes.
+/// Tracks timestamps, target hosts, ports, bytes transferred, and status codes.
 #[derive(Clone, Debug)]
 pub struct Entry {
-    /// Milliseconds since the Unix epoch (wall-clock, monotonic-ish).
+    /// Milliseconds since the Unix epoch.
     pub timestamp_ms: u128,
-    /// Local time as `HH:MM:SS`, for human-readable logs.
+    /// Local time string for human-readable logs.
     pub local_time: String,
-    /// Client source address (`ip:port`).
+    /// Client source address and port.
     pub client: String,
-    /// Destination host (the `Host` header authority).
+    /// Destination host from the Host header.
     pub host: String,
-    /// Destination port (the resolved connect port, e.g. 80 or 443).
+    /// Resolved destination port, such as 80 or 443.
     pub port: u16,
-    /// Protocol used: `HTTP` or `TLS` (for CONNECT tunnels).
+    /// Protocol used, either HTTP or TLS for CONNECT tunnels.
     pub protocol: &'static str,
-    /// The inbound HTTP method (`GET`, `POST`, ...).
+    /// Inbound HTTP method, such as GET or POST.
     pub method: String,
-    /// The request target path/query (without the authority), e.g. `/path?q=1`.
+    /// Request target path and query without the host.
     pub path: String,
     /// Bytes the client sent to the proxy.
     pub bytes_in: u64,
     /// Bytes the proxy sent back to the client from the origin response.
     pub bytes_out: u64,
-    /// HTTP status code from the origin (0 if no response arrived).
+    /// HTTP status code from the origin, or 0 if no response arrived.
     pub status: u16,
 }
 
@@ -66,27 +64,36 @@ impl Entry {
 /// Sender used by proxy connection threads to hand an [`Entry`] to the logger.
 pub type LogSender = Sender<Entry>;
 
+/// Handle to the logger thread, returned by [`spawn_logger`] so the caller can
+/// join it on shutdown. Joining the thread forces the log file to flush.
+pub type LogJoinHandle = JoinHandle<std::io::Result<()>>;
+
 /// Start the logger thread and return a [`LogSender`] for the caller to clone.
 ///
-/// The file is opened (truncated) here once; the logger thread then appends one
-/// line per [`Entry`] until every sender drops.
-pub fn spawn_logger(path: &str) -> LogSender {
+/// The file is created once here, and the logger thread appends one line per
+/// [`Entry`] until every sender drops.
+pub fn spawn_logger(path: &str) -> (LogSender, LogJoinHandle) {
+    // Create the channel and launch the background writer thread.
     let path = path.to_string();
     let (tx, rx) = std::sync::mpsc::channel::<Entry>();
-    std::thread::spawn(move || {
-        if let Err(e) = run(&path, rx) {
-            // Nothing meaningful we can do if logging itself fails, but at least
-            // surface it rather than silently swallowing it.
+    let handle = std::thread::spawn(move || {
+        let result = run(&path, rx);
+        // Surface any logger failure instead of silently ignoring it.
+        if let Err(e) = &result {
             eprintln!("logger error: {e}");
         }
+        result
     });
-    tx
+    (tx, handle)
 }
 
-/// The logger loop: keep the file open and append one line per entry.
+/// Keep the log file open and append one line per entry.
 fn run(path: &str, rx: Receiver<Entry>) -> std::io::Result<()> {
+    // Open the log file once and reuse a line buffer for each entry.
     let mut file = std::fs::File::create(path)?;
     let mut line = String::with_capacity(256);
+
+    // Drain entries until every sender drops on shutdown.
     while let Ok(entry) = rx.recv() {
         line.clear();
         line.push_str(&entry.to_line());
@@ -96,6 +103,8 @@ fn run(path: &str, rx: Receiver<Entry>) -> std::io::Result<()> {
         use std::io::Write as _;
         std::io::stdout().write_all(line.as_bytes()).ok();
     }
+
+    // Flush any remaining buffered bytes before the thread exits.
     file.flush()
 }
 
@@ -107,10 +116,9 @@ pub fn now_ms() -> u128 {
         .unwrap_or(0)
 }
 
-/// Current wall-clock time as `HH:MM:SS` (local time, best effort).
+/// Current time of day formatted as hours, minutes, and seconds.
 pub fn local_time() -> String {
-    // Rust std has no calendar API; derive an approximate clock from seconds-since-
-    // epoch so the log stays dependency-free. (Milestone 3 can add a real time lib.)
+    // Derive a simple clock from seconds since epoch to stay dependency-free.
     let secs = now_ms() / 1000;
     let hour = (secs / 3600) % 24;
     let min = (secs % 3600) / 60;

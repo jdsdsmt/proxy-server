@@ -1,82 +1,100 @@
 //! Per-connection handling and the bidirectional relay.
 //!
-//! [`handle_client`] is the entry point for one accepted client connection.
-//! Its job, in order:
-//!
-//! 1. Read the client request, buffering until a complete, parseable request is
-//!    available (see [`http::Http::parse`]).
-//! 2. Connect to the target host:port — or, for `CONNECT`, dial the TLS port and
-//!    just open a raw tunnel after acknowledging the client.
-//! 3. Forward the request to the origin (direct requests) and relay bytes in
-//!    both directions until the connection closes.
-//! 4. Emit one telemetry [`Entry`] so a log line captures the whole request.
+//! [`handle_client`] reads a request using [`http::Http::parse`], connects to
+//! the target server, forwards the request or opens a CONNECT tunnel, relays
+//! bytes until the connection closes or shutdown triggers, and logs the result.
 
 use crate::http::{Http, Target};
 use crate::logger::{Entry, LogSender, local_time, now_ms};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
+use tokio::sync::watch;
 
 /// Status line sent back to a client after a successful CONNECT.
 pub use crate::http::CONNECT_OK;
 
 /// Bytes held in the request read-buffer before we give up.
 ///
-/// HTTP requests are tiny; anything past ~1 MiB almost certainly means the
-/// client isn't speaking plaintext HTTP to us.
+/// HTTP request headers and moderate bodies fit comfortably inside 1 MiB.
 const MAX_REQUEST_BUFFER: usize = 1 << 20;
 
-/// Per-connection handler.
+/// Wait until the shutdown watch channel signals true or closes.
+async fn wait_for_shutdown(shutdown: &mut watch::Receiver<bool>) {
+    // Return right away if shutdown already fired, otherwise wait for an update.
+    if *shutdown.borrow() {
+        return;
+    }
+    while shutdown.changed().await.is_ok() {
+        if *shutdown.borrow() {
+            return;
+        }
+    }
+}
+
+/// Per-connection async handler.
 ///
-/// The one important design choice: **one OS thread per client connection**.
-/// Each thread blocks on `read`/`write` for its own socket, so a slow client
-/// can never stall another. (Milestone 2 swaps this for a non-blocking event
-/// loop, but keeps the same per-connection mental model.)
+/// Runs inside its own Tokio task so a slow client or origin never stalls other
+/// connections.
 pub async fn handle_client(
     mut stream: TcpStream,
     log_tx: LogSender,
+    mut shutdown: watch::Receiver<bool>,
 ) -> std::io::Result<()> {
     let client = peer_label(&stream)?;
 
-    // 1. Read + parse the inbound request.
-    let request = match read_request(&mut stream).await? {
-        Some(req) => req,
-        None => return Ok(()), // client connected but sent nothing usable
+    // Read and parse the inbound request, stopping early on shutdown.
+    let request = tokio::select! {
+        res = read_request(&mut stream) => match res? {
+            Some(req) => req,
+            None => return Ok(()), // Client connected but sent nothing usable.
+        },
+        () = wait_for_shutdown(&mut shutdown) => return Ok(()),
     };
 
     let is_connect = request.method.eq_ignore_ascii_case("CONNECT");
 
-    // Measure client -> proxy bytes: the request line + headers + body, plus the
-    // CRLF that terminates the header block.
-    let bytes_in = request.request_line.len()
-        + request.headers.len()
-        + request.body.len()
-        + 2;
+    // Count inbound bytes from the request line, headers, body, and line break.
+    let bytes_in = request.request_line.len() + request.headers.len() + request.body.len() + 2;
 
-    // 2. Establish the outbound connection.
-    let outbound = if is_connect {
-        // CONNECT: dial the TLS port. Everything after we ACK is opaque TLS.
-        let target = request.target.clone();
-        let port = target.effective_port(true);
-        connect_to(&target, port).await?
-    } else {
-        // Direct: send the rebuilt request to the origin.
-        let target = request.target.clone();
-        let port = target.effective_port(false);
-        let mut origin = connect_to(&target, port).await?;
-        let req_bytes = build_inbound_request(&request);
-        origin.write_all(&req_bytes).await?;
-        origin
+    // Connect to the target server, stopping early on shutdown.
+    let target = request.target.clone();
+    let port = target.effective_port(is_connect);
+    let mut outbound = tokio::select! {
+        res = connect_to(&target, port) => res?,
+        () = wait_for_shutdown(&mut shutdown) => return Ok(()),
     };
 
-    // Capture the destination port for telemetry before we split the sockets.
-    let destination_port = outbound.peer_addr().ok().map(|a| a.port()).unwrap_or(0);
+    // Send the rewritten request immediately for direct HTTP connections.
+    if !is_connect {
+        let req_bytes = build_inbound_request(&request);
+        outbound.write_all(&req_bytes).await?;
+    }
+
+    // Capture the destination port for logging before we split the sockets.
+    let destination_port = outbound.peer_addr().ok().map(|a| a.port()).unwrap_or(port);
     let path = request_path(&request);
 
-    // 3 + 4. Split each socket into read/write halves, relay both directions on
-    //    their own async tasks, then build telemetry and tear down.
-    let relay_status = relay_streams(stream, outbound, is_connect).await;
+    // Log the request right away so long-lived CONNECT tunnels show up immediately.
+    let request_entry = Entry {
+        timestamp_ms: now_ms(),
+        local_time: local_time(),
+        client: client.clone(),
+        host: request.target.host.clone(),
+        port: destination_port,
+        protocol: if is_connect { "TLS" } else { "HTTP" },
+        method: request.method.clone(),
+        path: path.clone(),
+        bytes_in: bytes_in as u64,
+        bytes_out: 0,
+        status: 0,
+    };
+    let _ = log_tx.send(request_entry);
 
-    let entry = Entry {
+    // Split both sockets, relay traffic in both directions, and log completion.
+    let relay_result = relay_streams(stream, outbound, is_connect, shutdown).await;
+
+    // Log the completed request with final byte counts and HTTP status.
+    let response_entry = Entry {
         timestamp_ms: now_ms(),
         local_time: local_time(),
         client,
@@ -85,88 +103,123 @@ pub async fn handle_client(
         protocol: if is_connect { "TLS" } else { "HTTP" },
         method: request.method,
         path,
-        bytes_in: bytes_in as u64,
-        bytes_out: relay_status.bytes_out,
-        status: relay_status.status,
+        bytes_in: relay_result.bytes_in,
+        bytes_out: relay_result.bytes_out,
+        status: relay_result.status,
     };
-    let _ = log_tx.send(entry);
+    let _ = log_tx.send(response_entry);
     Ok(())
 }
 
-/// A result of the relay, captured for telemetry.
+/// Summary of a finished relay, captured for logging.
 struct RelayResult {
+    bytes_in: u64,
     bytes_out: u64,
     status: u16,
 }
 
-/// Split both sockets and relay: origin→client and client→origin.
+/// Split both sockets and relay traffic between client and origin.
 ///
-/// origin→client runs on an async task; for a CONNECT tunnel we also spawn
-/// client→origin on a second async task (so a slow client can't stall the TLS
-/// stream). For a direct request we only relay origin→client (the request was
-/// already sent before this call). Returns a [`RelayResult`] summarizing the run
-/// for telemetry.
+/// When shutdown becomes true, active relay tasks are aborted and socket
+/// halves drop so peers close cleanly.
 async fn relay_streams(
     client: TcpStream,
     origin: TcpStream,
     is_connect: bool,
+    shutdown: watch::Receiver<bool>,
 ) -> RelayResult {
-    // Split each socket into owned read/write halves so each direction can own
-    // its own handle without a borrow escaping into a task. A single TCP socket
-    // allows simultaneous read and write on those halves.
+    // Split both streams so read and write directions can run concurrently.
     let (origin_read, origin_write) = origin.into_split();
-    let (client_read, mut client_write) = client.into_split();
-    // We keep these half-handles alive until the relay tasks finish, then drop
-    // them so the socket closes cleanly once the last relay handle is gone
-    // (this is the graceful teardown).
+    let (client_read, client_write) = client.into_split();
+    relay_halves(
+        origin_read,
+        origin_write,
+        client_read,
+        client_write,
+        is_connect,
+        shutdown,
+    )
+    .await
+}
 
-    // For CONNECT, tell the client the tunnel is open *before* we hand the
-    // client write-half to the relay task. Without this ACK the client will
-    // never begin the TLS handshake.
+/// Core bidirectional relay operating on already-split read and write halves so
+/// it can be tested with real TcpStreams or in-memory duplex pipes.
+async fn relay_halves<OR, OW, CR, CW>(
+    origin_read: OR,
+    origin_write: OW,
+    client_read: CR,
+    mut client_write: CW,
+    is_connect: bool,
+    mut shutdown: watch::Receiver<bool>,
+) -> RelayResult
+where
+    OR: tokio::io::AsyncRead + Unpin + Send + 'static,
+    OW: tokio::io::AsyncWrite + Unpin + Send + 'static,
+    CR: tokio::io::AsyncRead + Unpin + Send + 'static,
+    CW: tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    // For CONNECT, tell the client the tunnel is open before starting the
+    // relay task so the client begins its TLS handshake.
     if is_connect {
         if let Err(e) = client_write.write_all(CONNECT_OK).await {
             eprintln!("failed to send CONNECT_OK: {e}");
-            return RelayResult { bytes_out: 0, status: 0 };
+            return RelayResult {
+                bytes_in: 0,
+                bytes_out: 0,
+                status: 0,
+            };
         }
         let _ = client_write.flush().await;
     }
 
-    // origin → client, on a dedicated async task.
-    let origin_task = tokio::spawn(async move { relay_b_to_a(origin_read, client_write).await });
+    // Relay origin to client on its own task.
+    let mut origin_task =
+        tokio::spawn(async move { relay_b_to_a(origin_read, client_write).await });
 
-    // client → origin, only for CONNECT tunnels (the full request was already
-    // sent to the origin for direct requests).
-    let client_task = if is_connect {
-        Some(tokio::spawn(async move { relay_a_to_b(client_read, origin_write).await }))
+    if is_connect {
+        // Relay client to origin for CONNECT tunnels.
+        let mut client_task =
+            tokio::spawn(async move { relay_a_to_b(client_read, origin_write).await });
+
+        // Wait for both tunnel directions to finish, or abort them on shutdown.
+        tokio::select! {
+            () = wait_for_shutdown(&mut shutdown) => {
+                origin_task.abort();
+                client_task.abort();
+                let (bytes_out, status) = origin_task.await.unwrap_or((0, 0));
+                let bytes_in = client_task.await.unwrap_or(0);
+                RelayResult { bytes_in, bytes_out, status }
+            }
+            (origin_res, client_res) = async { tokio::join!(&mut origin_task, &mut client_task) } => {
+                let (bytes_out, status) = origin_res.unwrap_or((0, 0));
+                let bytes_in = client_res.unwrap_or(0);
+                RelayResult { bytes_in, bytes_out, status }
+            }
+        }
     } else {
-        None
-    };
+        // For direct HTTP the request was already sent, so drop the unused upload halves.
+        drop(client_read);
+        drop(origin_write);
 
-    // Wait for both relay directions. `join!` is used via `.await` on the joined
-    // tasks; once both finish, every local half-handle falls out of scope here,
-    // closing the sockets — the graceful teardown.
-    let origin_result = origin_task.await;
-    if let Some(client_task) = client_task {
-        let _ = client_task.await;
+        // Wait for the origin response to finish, or abort on shutdown.
+        tokio::select! {
+            () = wait_for_shutdown(&mut shutdown) => {
+                origin_task.abort();
+                let (bytes_out, status) = origin_task.await.unwrap_or((0, 0));
+                RelayResult { bytes_in: 0, bytes_out, status }
+            }
+            origin_res = &mut origin_task => {
+                let (bytes_out, status) = origin_res.unwrap_or((0, 0));
+                RelayResult { bytes_in: 0, bytes_out, status }
+            }
+        }
     }
-
-    // Propagate any relay panic as an error; otherwise summarize the run.
-    let (bytes_out, status) = match origin_result {
-        Ok(result) => result,
-        Err(_) => (0, 0),
-    };
-
-    RelayResult { bytes_out, status }
 }
 
-/// Read from `from` and write to `to` until `from` closes.
+/// Copy bytes from `from` to `to` until EOF, then shut down the write half.
 ///
-/// Returns `(bytes_out, status)` where `status` is only meaningful for plaintext
-/// HTTP responses (0 for TLS).
-async fn relay_b_to_a<R, W>(
-    mut from: R,
-    mut to: W,
-) -> (u64, u16)
+/// Returns the byte count and parsed HTTP status, or 0 for TLS traffic.
+async fn relay_b_to_a<R, W>(mut from: R, mut to: W) -> (u64, u16)
 where
     R: tokio::io::AsyncRead + std::marker::Unpin,
     W: tokio::io::AsyncWrite + std::marker::Unpin,
@@ -176,9 +229,13 @@ where
     let mut status_out: u16 = 0;
     let mut saw_first = false;
 
+    // Copy response chunks and inspect the first chunk for an HTTP status code.
     loop {
         match from.read(&mut buf).await {
-            Ok(0) => break, // the source closed; done
+            Ok(0) => {
+                let _ = to.shutdown().await;
+                break;
+            }
             Ok(n) => {
                 if !saw_first {
                     if let Some(code) = try_parse_status(&buf[..n]) {
@@ -188,7 +245,7 @@ where
                 }
                 bytes_out += n as u64;
                 if to.write_all(&buf[..n]).await.is_err() {
-                    break; // destination closed or errored; stop
+                    break;
                 }
             }
             Err(_) => break,
@@ -197,8 +254,7 @@ where
     (bytes_out, status_out)
 }
 
-/// Stream `a -> b` bytes from `a` into `b` until `a` closes, returning the total
-/// number of bytes written. Both sockets are owned for their entire lifetime.
+/// Copy bytes from `a` to `b` until EOF, shut down the write half, and return the byte count.
 async fn relay_a_to_b<R, W>(mut a: R, mut b: W) -> u64
 where
     R: tokio::io::AsyncRead + std::marker::Unpin,
@@ -206,13 +262,18 @@ where
 {
     let mut buf = [0u8; 8192];
     let mut sent: u64 = 0;
+
+    // Forward client chunks until EOF or write failure.
     loop {
         match a.read(&mut buf).await {
-            Ok(0) => return sent,
+            Ok(0) => {
+                let _ = b.shutdown().await;
+                return sent;
+            }
             Ok(n) => {
                 sent += n as u64;
                 if b.write_all(&buf[..n]).await.is_err() {
-                    return sent; // b closed or errored
+                    return sent;
                 }
             }
             Err(_) => return sent,
@@ -225,9 +286,10 @@ async fn read_request(stream: &mut TcpStream) -> std::io::Result<Option<Http>> {
     let mut buffer = Vec::with_capacity(4096);
     let mut chunk = [0u8; 4096];
 
+    // Buffer incoming chunks until a complete HTTP request can be parsed.
     loop {
         match stream.read(&mut chunk).await {
-            Ok(0) => return Ok(None), // EOF before a usable request
+            Ok(0) => return Ok(None), // EOF before a usable request.
             Ok(n) => {
                 buffer.extend_from_slice(&chunk[..n]);
                 if buffer.len() > MAX_REQUEST_BUFFER {
@@ -246,13 +308,13 @@ async fn read_request(stream: &mut TcpStream) -> std::io::Result<Option<Http>> {
     }
 }
 
-/// Connect to a resolved `host:port`.
+/// Connect to the resolved host and port.
 async fn connect_to(target: &Target, port: u16) -> std::io::Result<TcpStream> {
     let addr = format!("{}:{}", target.host, port);
     TcpStream::connect(addr).await
 }
 
-/// Build the bytes to send to the origin: request line + headers + body.
+/// Combine the request line, headers, and body for the origin server.
 fn build_inbound_request(req: &Http) -> Vec<u8> {
     let mut out = Vec::new();
     out.extend_from_slice(&req.request_line);
@@ -264,7 +326,7 @@ fn build_inbound_request(req: &Http) -> Vec<u8> {
 
 /// Best-effort parse of an HTTP status code from the start of a response.
 fn try_parse_status(bytes: &[u8]) -> Option<u16> {
-    // Expect "HTTP/1.1 <code> ...".
+    // Check that the first line begins with an HTTP version prefix.
     let line = match crate::http::find_subsequence(bytes, b"\r\n") {
         Some(i) => &bytes[..i],
         None => bytes,
@@ -272,36 +334,45 @@ fn try_parse_status(bytes: &[u8]) -> Option<u16> {
     if !line.starts_with(b"HTTP/") {
         return None;
     }
-    let code_slice = &line[9..];
-    let end = code_slice
+
+    // Skip whitespace after the version and read the 3-digit status code.
+    let space = line.iter().position(|&c| c == b' ')?;
+    let after_space = &line[space + 1..];
+    let trimmed_start = after_space
+        .iter()
+        .position(|&c| c != b' ')
+        .map(|i| &after_space[i..])?;
+    let end = trimmed_start
         .iter()
         .position(|&c| c == b' ' || c == b'\t' || c == 0)
-        .unwrap_or(code_slice.len());
-    let digits = &code_slice[..end];
-    if digits.is_empty() || !digits.iter().all(|c| c.is_ascii_digit()) {
+        .unwrap_or(trimmed_start.len());
+    let digits = &trimmed_start[..end];
+    if digits.len() != 3 || !digits.iter().all(|c| c.is_ascii_digit()) {
         return None;
     }
     std::str::from_utf8(digits).ok().and_then(|s| s.parse().ok())
 }
 
-/// Extract the path/query portion of the request target for logging.
+/// Extract the path and query portion of the request target for logging.
 fn request_path(req: &Http) -> String {
-    // request_line is "METHOD <absolute-url> HTTP/1.1" (or "CONNECT host:port ...").
+    // Split the request line into method, target, and version.
     let request_line = String::from_utf8_lossy(&req.request_line);
     let parts: Vec<&str> = request_line.splitn(3, ' ').collect();
     if parts.len() < 3 {
         return request_line.to_string();
     }
     let target = parts[1];
-    // Absolute-form: the URL is "scheme://<host>[:port]/path". Strip the
-    // scheme and the (already parsed) host so we log the real path, e.g.
-    // "http://jdools.com/xyz?a=1" -> "/xyz?a=1". Cutting at the first "/"
-    // (as a naive version does) would leave the leading "//" of "://".
-    if target.starts_with("http://") || target.starts_with("https://") {
-        let after_scheme = &target[7..]; // everything past "http(s)://"
+    if target.starts_with('/') {
+        return target.to_string();
+    }
+
+    // Strip the scheme and host from full URLs, or drop the port on CONNECT targets.
+    if let Some(after_scheme) = target
+        .strip_prefix("http://")
+        .or_else(|| target.strip_prefix("https://"))
+    {
         let after_host = match after_scheme.find(&req.target.host) {
             Some(i) => &after_scheme[i + req.target.host.len()..],
-            // Host not found for some reason; fall back to what we have.
             None => after_scheme,
         };
         if after_host.is_empty() {
@@ -309,17 +380,22 @@ fn request_path(req: &Http) -> String {
         } else {
             after_host.to_string()
         }
-    } else {
-        // CONNECT authority-form: log host:port, dropping the port for brevity.
-        if let Some(colon) = target.find(':') {
-            target[..colon].to_string()
+    } else if target.starts_with('[') {
+        // Keep just the bracketed IPv6 host for CONNECT logs.
+        if let Some(end) = target.find(']') {
+            target[..=end].to_string()
         } else {
             target.to_string()
         }
+    } else if let Some(colon) = target.find(':') {
+        // Drop the port from CONNECT targets for brevity.
+        target[..colon].to_string()
+    } else {
+        target.to_string()
     }
 }
 
-/// A human-readable `ip:port` label for a connected stream's peer.
+/// Format the peer address and port as a string.
 fn peer_label(stream: &TcpStream) -> std::io::Result<String> {
     stream.peer_addr().map(|a| a.to_string())
 }
@@ -335,7 +411,10 @@ mod tests {
     use crate::http::{Http, Target};
 
     fn req_line(url: &str) -> Http {
-        let target = Target { host: "example.com".to_string(), port: None };
+        let target = Target {
+            host: "example.com".to_string(),
+            port: None,
+        };
         let request_line = format!("GET {url} HTTP/1.1");
         Http {
             method: "GET".to_string(),
@@ -347,8 +426,13 @@ mod tests {
     }
 
     #[test]
+    fn origin_form_path_is_preserved_including_colons() {
+        let r = req_line("/xyz:123?a=1");
+        assert_eq!(request_path(&r), "/xyz:123?a=1");
+    }
+
+    #[test]
     fn strips_scheme_and_host_from_absolute_form() {
-        // Regression: cutting at the first "/" leaves "//" of the "://" scheme.
         let r = req_line("http://example.com/xyz?a=1");
         assert_eq!(request_path(&r), "/xyz?a=1");
     }
@@ -365,27 +449,47 @@ mod tests {
         assert_eq!(request_path(&r), "jdools.com");
     }
 
-    // --- Milestone 2: async relay unit tests -----------------------------
-    // These use an in-memory duplex pipe so they exercise the async relay
-    // logic without opening any real sockets.
+    #[test]
+    fn try_parse_status_handles_short_or_malformed_lines_without_panicking() {
+        assert_eq!(try_parse_status(b"HTTP/1"), None);
+        assert_eq!(try_parse_status(b"HTTP/1.1"), None);
+        assert_eq!(try_parse_status(b"HTTP/1.0 404 Not Found\r\n"), Some(404));
+        assert_eq!(try_parse_status(b"HTTP/1.1 200\r\n"), Some(200));
+    }
+
+    #[test]
+    fn build_inbound_request_keeps_origin_form_and_strips_request_line_from_headers() {
+        let raw = b"GET http://example.com/hello?a=1 HTTP/1.1\r\n\
+                    Host: example.com\r\n\
+                    Proxy-Connection: keep-alive\r\n\
+                    X-Test: 1\r\n\r\n";
+        let req = Http::parse(raw).expect("parsed");
+        let built = String::from_utf8(build_inbound_request(&req)).expect("utf8");
+        assert!(built.starts_with("GET /hello?a=1 HTTP/1.1\r\n"));
+        assert!(!built.contains("Proxy-Connection"));
+        assert!(!built.contains("http://example.com"));
+        assert!(built.contains("Host: example.com\r\n"));
+        assert!(built.contains("X-Test: 1\r\n"));
+        assert!(built.contains("Connection: close\r\n"));
+        assert!(built.ends_with("\r\n\r\n"));
+    }
 
     /// Drive `relay_a_to_b` on its own task while feeding the given bytes in,
     /// then return everything that came out the other end.
     #[tokio::test]
     async fn relay_a_to_b_streams_bytes() {
         let (a_in, mut a_out) = tokio::io::duplex(4096);
-        let (mut b_in, mut b_out) = tokio::io::duplex(4096);
+        let (mut b_in, b_out) = tokio::io::duplex(4096);
         let data = b"hello from the relay";
 
-        // `relay_a_to_b` reads from `a_in` and writes to `b_out`. Feed data
-        // into the far end (`a_out`), then pass `a_in` to the relay.
         a_out.write_all(data).await.unwrap();
         drop(a_out);
         let handle = tokio::spawn(async move { relay_a_to_b(a_in, b_out).await });
 
         let mut out_buf = Vec::new();
         b_in.read_to_end(&mut out_buf).await.unwrap();
-        let _sent = handle.await.expect("relay task panicked");
+        let sent = handle.await.expect("relay task panicked");
+        assert_eq!(sent, data.len() as u64);
         assert_eq!(out_buf, b"hello from the relay");
     }
 
@@ -399,9 +503,6 @@ mod tests {
         let payload = b"<html></html>";
         let combined = [response.as_slice(), payload.as_slice()].concat();
 
-        // `relay_b_to_a` reads from `input_read` and writes to `output_write`.
-        // Feed data into the far end (`input_write`), then pass `input_read`
-        // to the relay and read output from `output_read`.
         input_write.write_all(&combined).await.unwrap();
         drop(input_write);
         let handle = tokio::spawn(async move { relay_b_to_a(input_read, output_write).await });
@@ -412,5 +513,132 @@ mod tests {
         assert_eq!(status, 200);
         assert_eq!(bytes_out, combined.len() as u64);
         assert_eq!(out_buf, combined);
+    }
+
+    /// Verify `relay_halves` relays a direct HTTP response and propagates both
+    /// `bytes_out` and `status` cleanly.
+    #[tokio::test]
+    async fn relay_halves_relays_direct_http() {
+        let (client_proxy_side, mut client_peer) = tokio::io::duplex(4096);
+        let (origin_proxy_side, mut origin_peer) = tokio::io::duplex(4096);
+        let (client_read, client_write) = tokio::io::split(client_proxy_side);
+        let (origin_read, origin_write) = tokio::io::split(origin_proxy_side);
+        let (_sd_tx, sd_rx) = watch::channel(false);
+
+        let origin_srv = tokio::spawn(async move {
+            origin_peer
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello")
+                .await
+                .unwrap();
+            let _ = origin_peer.shutdown().await;
+        });
+
+        let client_read_task = tokio::spawn(async move {
+            let mut buf = Vec::new();
+            client_peer.read_to_end(&mut buf).await.unwrap();
+            buf
+        });
+
+        let result = relay_halves(
+            origin_read,
+            origin_write,
+            client_read,
+            client_write,
+            false,
+            sd_rx,
+        )
+        .await;
+        let received = client_read_task.await.unwrap();
+        origin_srv.await.unwrap();
+
+        assert_eq!(result.status, 200);
+        assert_eq!(result.bytes_out, received.len() as u64);
+        assert_eq!(received, b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello");
+    }
+
+    /// Verify `relay_halves` aborts an idle CONNECT relay promptly when
+    /// shutdown is signaled.
+    #[tokio::test]
+    async fn relay_halves_unblocks_on_shutdown_signal() {
+        let (client_proxy_side, mut client_peer) = tokio::io::duplex(4096);
+        let (origin_proxy_side, _origin_peer) = tokio::io::duplex(4096);
+        let (client_read, client_write) = tokio::io::split(client_proxy_side);
+        let (origin_read, origin_write) = tokio::io::split(origin_proxy_side);
+        let (sd_tx, sd_rx) = watch::channel(false);
+
+        let relay_fut = tokio::spawn(async move {
+            relay_halves(
+                origin_read,
+                origin_write,
+                client_read,
+                client_write,
+                true,
+                sd_rx,
+            )
+            .await
+        });
+
+        // Client receives CONNECT_OK first, then both peers stay idle.
+        let mut ack = [0u8; CONNECT_OK.len()];
+        client_peer.read_exact(&mut ack).await.unwrap();
+        assert_eq!(&ack, CONNECT_OK);
+
+        let _ = sd_tx.send(true);
+
+        let res = tokio::time::timeout(std::time::Duration::from_secs(1), relay_fut)
+            .await
+            .expect("relay_halves hung after shutdown")
+            .expect("relay task panicked");
+        assert_eq!(res.bytes_out, 0);
+    }
+
+    /// Verify `relay_halves` in CONNECT mode relays traffic in both directions,
+    /// propagates half-closes, and reports both `bytes_in` and `bytes_out`.
+    #[tokio::test]
+    async fn relay_halves_connect_tunnel_tracks_both_directions() {
+        let (client_proxy_side, mut client_peer) = tokio::io::duplex(4096);
+        let (origin_proxy_side, mut origin_peer) = tokio::io::duplex(4096);
+        let (client_read, client_write) = tokio::io::split(client_proxy_side);
+        let (origin_read, origin_write) = tokio::io::split(origin_proxy_side);
+        let (_sd_tx, sd_rx) = watch::channel(false);
+
+        let client_task = tokio::spawn(async move {
+            let mut ack = [0u8; CONNECT_OK.len()];
+            client_peer.read_exact(&mut ack).await.unwrap();
+            assert_eq!(&ack, CONNECT_OK);
+
+            client_peer.write_all(b"client-hello").await.unwrap();
+            let _ = client_peer.shutdown().await;
+
+            let mut resp = Vec::new();
+            client_peer.read_to_end(&mut resp).await.unwrap();
+            resp
+        });
+
+        let origin_task = tokio::spawn(async move {
+            let mut req = Vec::new();
+            origin_peer.read_to_end(&mut req).await.unwrap();
+            origin_peer.write_all(b"server-hello").await.unwrap();
+            let _ = origin_peer.shutdown().await;
+            req
+        });
+
+        let result = relay_halves(
+            origin_read,
+            origin_write,
+            client_read,
+            client_write,
+            true,
+            sd_rx,
+        )
+        .await;
+
+        let origin_got = origin_task.await.unwrap();
+        let client_got = client_task.await.unwrap();
+        assert_eq!(origin_got, b"client-hello");
+        assert_eq!(client_got, b"server-hello");
+        assert_eq!(result.bytes_in, b"client-hello".len() as u64);
+        assert_eq!(result.bytes_out, b"server-hello".len() as u64);
+        assert_eq!(result.status, 0);
     }
 }
