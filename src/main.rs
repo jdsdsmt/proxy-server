@@ -19,6 +19,7 @@ struct Config {
     host: String,
     port: u16,
     log: String,
+    timeouts: proxy::Timeouts,
 }
 
 const USAGE: &str = "\
@@ -26,43 +27,78 @@ proxy-server — a forward HTTP proxy built from raw TCP sockets
 
 Usage:
   proxy-server [--host ADDR] [--port N] [--log FILE]
+               [--connect-timeout SECS] [--idle-timeout SECS]
 
 Defaults:
-  --host  127.0.0.1
-  --port  8080
-  --log   proxy.log
+  --host             127.0.0.1
+  --port             8080
+  --log              proxy.log
+  --connect-timeout  10
+  --idle-timeout     60
 
 To use it from a browser, set the HTTP proxy to:
   <this host> : <this port>
 and then load an http:// or https:// web page.";
 
+/// Parse a positive integer seconds flag into a [`Duration`].
+fn parse_positive_secs(flag: &str, value: Option<String>) -> Result<Duration, String> {
+    let raw = value.ok_or_else(|| format!("missing value for {flag}"))?;
+    let secs: u64 = raw
+        .parse()
+        .map_err(|_| format!("{flag} must be a positive number of seconds"))?;
+    if secs == 0 {
+        return Err(format!("{flag} must be greater than 0"));
+    }
+    Ok(Duration::from_secs(secs))
+}
+
 /// Parse the command-line arguments into a [`Config`].
 fn parse_args() -> Result<Config, String> {
+    parse_args_from(std::env::args().skip(1))
+}
+
+/// Parse an iterator of CLI arguments into a [`Config`].
+fn parse_args_from<I>(args: I) -> Result<Config, String>
+where
+    I: IntoIterator<Item = String>,
+{
     let mut host = "127.0.0.1".to_string();
     let mut port: u16 = 8080;
     let mut log = "proxy.log".to_string();
+    let mut timeouts = proxy::Timeouts::default();
 
     // Walk through CLI flags and override the default values.
-    let mut args = std::env::args().skip(1);
+    let mut args = args.into_iter();
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--help" | "-h" => {
                 print!("{USAGE}");
                 std::process::exit(0);
             }
-            "--host" => host = args.next().ok_or("missing value for --host")?.clone(),
+            "--host" => host = args.next().ok_or("missing value for --host")?,
             "--port" => {
                 port = args
                     .next()
                     .and_then(|s| s.parse().ok())
                     .ok_or("--port must be a number")?
             }
-            "--log" => log = args.next().ok_or("missing value for --log")?.clone(),
+            "--log" => log = args.next().ok_or("missing value for --log")?,
+            "--connect-timeout" => {
+                timeouts.connect = parse_positive_secs("--connect-timeout", args.next())?;
+            }
+            "--idle-timeout" => {
+                timeouts.idle_relay = parse_positive_secs("--idle-timeout", args.next())?;
+            }
             other => return Err(format!("unknown argument: {other}\n\n{USAGE}")),
         }
     }
 
-    Ok(Config { host, port, log })
+    Ok(Config {
+        host,
+        port,
+        log,
+        timeouts,
+    })
 }
 
 #[tokio::main]
@@ -135,8 +171,11 @@ async fn run(
                         // Spawn a dedicated task for each incoming client.
                         let tx = (*log_tx).clone();
                         let sd = shutdown_rx.clone();
+                        let timeouts = cfg.timeouts;
                         tasks.spawn(async move {
-                            if let Err(e) = proxy::handle_client(stream, tx, sd).await {
+                            if let Err(e) =
+                                proxy::handle_client(stream, tx, sd, timeouts).await
+                            {
                                 eprintln!("connection error: {e}");
                             }
                         });
@@ -186,5 +225,49 @@ async fn drain_active_requests(tasks: &mut JoinSet<()>) {
             tasks.len()
         );
         tasks.shutdown().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_args_uses_default_timeouts() {
+        let cfg = parse_args_from(std::iter::empty::<String>()).unwrap();
+        assert_eq!(cfg.timeouts.connect, proxy::CONNECT_TIMEOUT);
+        assert_eq!(cfg.timeouts.idle_relay, proxy::IDLE_RELAY_TIMEOUT);
+        assert_eq!(cfg.timeouts.request_read, proxy::REQUEST_READ_TIMEOUT);
+    }
+
+    #[test]
+    fn parse_args_accepts_connect_and_idle_timeout_overrides() {
+        let args = [
+            "--connect-timeout",
+            "3",
+            "--idle-timeout",
+            "15",
+            "--port",
+            "9090",
+        ]
+        .into_iter()
+        .map(String::from);
+        let cfg = parse_args_from(args).unwrap();
+        assert_eq!(cfg.port, 9090);
+        assert_eq!(cfg.timeouts.connect, Duration::from_secs(3));
+        assert_eq!(cfg.timeouts.idle_relay, Duration::from_secs(15));
+    }
+
+    #[test]
+    fn parse_args_rejects_zero_or_invalid_timeout() {
+        for bad in [
+            vec!["--connect-timeout", "0"],
+            vec!["--idle-timeout", "0"],
+            vec!["--connect-timeout", "abc"],
+            vec!["--idle-timeout"],
+        ] {
+            let res = parse_args_from(bad.into_iter().map(String::from));
+            assert!(res.is_err());
+        }
     }
 }

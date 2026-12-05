@@ -6,6 +6,8 @@
 
 use crate::http::{Http, Target};
 use crate::logger::{Entry, LogSender, local_time, now_ms};
+use std::future::Future;
+use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::watch;
@@ -13,10 +15,93 @@ use tokio::sync::watch;
 /// Status line sent back to a client after a successful CONNECT.
 pub use crate::http::CONNECT_OK;
 
+/// Maximum time allowed to receive a complete inbound HTTP request.
+pub const REQUEST_READ_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Maximum time allowed for upstream DNS resolution and TCP handshake.
+pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Maximum idle time allowed while relaying bytes in either direction.
+pub const IDLE_RELAY_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Configurable socket timeouts applied per connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Timeouts {
+    pub request_read: Duration,
+    pub connect: Duration,
+    pub idle_relay: Duration,
+}
+
+impl Default for Timeouts {
+    fn default() -> Self {
+        Self {
+            request_read: REQUEST_READ_TIMEOUT,
+            connect: CONNECT_TIMEOUT,
+            idle_relay: IDLE_RELAY_TIMEOUT,
+        }
+    }
+}
+
 /// Bytes held in the request read-buffer before we give up.
 ///
 /// HTTP request headers and moderate bodies fit comfortably inside 1 MiB.
 const MAX_REQUEST_BUFFER: usize = 1 << 20;
+
+/// Typed proxy failure modes mapped to client-facing HTTP error responses.
+#[derive(Debug)]
+enum ProxyError {
+    /// Request was malformed or exceeded `MAX_REQUEST_BUFFER` (`400 Bad Request`).
+    BadRequest(&'static str),
+    /// Upstream connection or write failed (`502 Bad Gateway`).
+    BadGateway(String),
+    /// Reading client request or connecting upstream timed out (`504 Gateway Timeout`).
+    GatewayTimeout(&'static str),
+    /// Client socket I/O failed before a response could be sent.
+    ClientIo(std::io::Error),
+}
+
+/// Send a plain-text HTTP error response and shut down the client write half.
+async fn send_error_response<W>(
+    stream: &mut W,
+    status: u16,
+    reason: &str,
+    msg: &str,
+) -> std::io::Result<()>
+where
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    let response = format!(
+        "HTTP/1.1 {status} {reason}\r\n\
+         Content-Type: text/plain\r\n\
+         Content-Length: {len}\r\n\
+         Connection: close\r\n\
+         \r\n\
+         {msg}",
+        len = msg.len(),
+    );
+    stream.write_all(response.as_bytes()).await?;
+    stream.flush().await?;
+    stream.shutdown().await
+}
+
+/// Map a [`ProxyError`] to an HTTP error response when applicable.
+async fn handle_proxy_error(stream: &mut TcpStream, err: ProxyError) -> std::io::Result<()> {
+    match err {
+        ProxyError::BadRequest(msg) => {
+            let _ = send_error_response(stream, 400, "Bad Request", msg).await;
+            Ok(())
+        }
+        ProxyError::BadGateway(msg) => {
+            let _ = send_error_response(stream, 502, "Bad Gateway", &msg).await;
+            Ok(())
+        }
+        ProxyError::GatewayTimeout(msg) => {
+            let _ = send_error_response(stream, 504, "Gateway Timeout", msg).await;
+            Ok(())
+        }
+        ProxyError::ClientIo(e) => Err(e),
+    }
+}
 
 /// Wait until the shutdown watch channel signals true or closes.
 async fn wait_for_shutdown(shutdown: &mut watch::Receiver<bool>) {
@@ -36,17 +121,34 @@ async fn wait_for_shutdown(shutdown: &mut watch::Receiver<bool>) {
 /// Runs inside its own Tokio task so a slow client or origin never stalls other
 /// connections.
 pub async fn handle_client(
+    stream: TcpStream,
+    log_tx: LogSender,
+    shutdown: watch::Receiver<bool>,
+    timeouts: Timeouts,
+) -> std::io::Result<()> {
+    handle_client_inner(stream, log_tx, shutdown, timeouts, connect_to).await
+}
+
+/// Core client handler parameterized over the upstream connector for testing.
+async fn handle_client_inner<F, Fut>(
     mut stream: TcpStream,
     log_tx: LogSender,
     mut shutdown: watch::Receiver<bool>,
-) -> std::io::Result<()> {
+    timeouts: Timeouts,
+    connect_fn: F,
+) -> std::io::Result<()>
+where
+    F: FnOnce(Target, u16) -> Fut,
+    Fut: Future<Output = std::io::Result<TcpStream>>,
+{
     let client = peer_label(&stream)?;
 
     // Read and parse the inbound request, stopping early on shutdown.
     let request = tokio::select! {
-        res = read_request(&mut stream) => match res? {
-            Some(req) => req,
-            None => return Ok(()), // Client connected but sent nothing usable.
+        res = read_request(&mut stream, timeouts.request_read) => match res {
+            Ok(Some(req)) => req,
+            Ok(None) => return Ok(()), // Client connected but sent nothing usable.
+            Err(err) => return handle_proxy_error(&mut stream, err).await,
         },
         () = wait_for_shutdown(&mut shutdown) => return Ok(()),
     };
@@ -56,18 +158,40 @@ pub async fn handle_client(
     // Count inbound bytes from the request line, headers, body, and line break.
     let bytes_in = request.request_line.len() + request.headers.len() + request.body.len() + 2;
 
-    // Connect to the target server, stopping early on shutdown.
+    // Connect to the target server within connect timeout, stopping early on shutdown.
     let target = request.target.clone();
     let port = target.effective_port(is_connect);
     let mut outbound = tokio::select! {
-        res = connect_to(&target, port) => res?,
+        res = tokio::time::timeout(timeouts.connect, connect_fn(target, port)) => match res {
+            Ok(Ok(conn)) => conn,
+            Ok(Err(e)) => {
+                return handle_proxy_error(
+                    &mut stream,
+                    ProxyError::BadGateway(format!("upstream connection failed: {e}")),
+                )
+                .await;
+            }
+            Err(_) => {
+                return handle_proxy_error(
+                    &mut stream,
+                    ProxyError::GatewayTimeout("upstream connect timed out"),
+                )
+                .await;
+            }
+        },
         () = wait_for_shutdown(&mut shutdown) => return Ok(()),
     };
 
     // Send the rewritten request immediately for direct HTTP connections.
     if !is_connect {
         let req_bytes = build_inbound_request(&request);
-        outbound.write_all(&req_bytes).await?;
+        if let Err(e) = outbound.write_all(&req_bytes).await {
+            return handle_proxy_error(
+                &mut stream,
+                ProxyError::BadGateway(format!("upstream write failed: {e}")),
+            )
+            .await;
+        }
     }
 
     // Capture the destination port for logging before we split the sockets.
@@ -91,7 +215,14 @@ pub async fn handle_client(
     let _ = log_tx.send(request_entry);
 
     // Split both sockets, relay traffic in both directions, and log completion.
-    let relay_result = relay_streams(stream, outbound, is_connect, shutdown).await;
+    let relay_result = relay_streams(
+        stream,
+        outbound,
+        is_connect,
+        shutdown,
+        timeouts.idle_relay,
+    )
+    .await;
 
     // Log the completed request with final byte counts and HTTP status.
     let response_entry = Entry {
@@ -127,6 +258,7 @@ async fn relay_streams(
     origin: TcpStream,
     is_connect: bool,
     shutdown: watch::Receiver<bool>,
+    idle_timeout: Duration,
 ) -> RelayResult {
     // Split both streams so read and write directions can run concurrently.
     let (origin_read, origin_write) = origin.into_split();
@@ -138,6 +270,7 @@ async fn relay_streams(
         client_write,
         is_connect,
         shutdown,
+        idle_timeout,
     )
     .await
 }
@@ -151,6 +284,7 @@ async fn relay_halves<OR, OW, CR, CW>(
     mut client_write: CW,
     is_connect: bool,
     mut shutdown: watch::Receiver<bool>,
+    idle_timeout: Duration,
 ) -> RelayResult
 where
     OR: tokio::io::AsyncRead + Unpin + Send + 'static,
@@ -174,12 +308,12 @@ where
 
     // Relay origin to client on its own task.
     let mut origin_task =
-        tokio::spawn(async move { relay_b_to_a(origin_read, client_write).await });
+        tokio::spawn(async move { relay_b_to_a(origin_read, client_write, idle_timeout).await });
 
     if is_connect {
         // Relay client to origin for CONNECT tunnels.
         let mut client_task =
-            tokio::spawn(async move { relay_a_to_b(client_read, origin_write).await });
+            tokio::spawn(async move { relay_a_to_b(client_read, origin_write, idle_timeout).await });
 
         // Wait for both tunnel directions to finish, or abort them on shutdown.
         tokio::select! {
@@ -216,10 +350,10 @@ where
     }
 }
 
-/// Copy bytes from `from` to `to` until EOF, then shut down the write half.
+/// Copy bytes from `from` to `to` until EOF or idle timeout, then shut down the write half.
 ///
 /// Returns the byte count and parsed HTTP status, or 0 for TLS traffic.
-async fn relay_b_to_a<R, W>(mut from: R, mut to: W) -> (u64, u16)
+async fn relay_b_to_a<R, W>(mut from: R, mut to: W, idle_timeout: Duration) -> (u64, u16)
 where
     R: tokio::io::AsyncRead + std::marker::Unpin,
     W: tokio::io::AsyncWrite + std::marker::Unpin,
@@ -231,12 +365,12 @@ where
 
     // Copy response chunks and inspect the first chunk for an HTTP status code.
     loop {
-        match from.read(&mut buf).await {
-            Ok(0) => {
+        match tokio::time::timeout(idle_timeout, from.read(&mut buf)).await {
+            Ok(Ok(0)) | Err(_) => {
                 let _ = to.shutdown().await;
                 break;
             }
-            Ok(n) => {
+            Ok(Ok(n)) => {
                 if !saw_first {
                     if let Some(code) = try_parse_status(&buf[..n]) {
                         status_out = code;
@@ -248,14 +382,15 @@ where
                     break;
                 }
             }
-            Err(_) => break,
+            Ok(Err(_)) => break,
         }
     }
     (bytes_out, status_out)
 }
 
-/// Copy bytes from `a` to `b` until EOF, shut down the write half, and return the byte count.
-async fn relay_a_to_b<R, W>(mut a: R, mut b: W) -> u64
+/// Copy bytes from `a` to `b` until EOF or idle timeout, shut down the write half,
+/// and return the byte count.
+async fn relay_a_to_b<R, W>(mut a: R, mut b: W, idle_timeout: Duration) -> u64
 where
     R: tokio::io::AsyncRead + std::marker::Unpin,
     W: tokio::io::AsyncWrite + std::marker::Unpin,
@@ -263,53 +398,68 @@ where
     let mut buf = [0u8; 8192];
     let mut sent: u64 = 0;
 
-    // Forward client chunks until EOF or write failure.
+    // Forward client chunks until EOF, idle timeout, or write failure.
     loop {
-        match a.read(&mut buf).await {
-            Ok(0) => {
+        match tokio::time::timeout(idle_timeout, a.read(&mut buf)).await {
+            Ok(Ok(0)) | Err(_) => {
                 let _ = b.shutdown().await;
                 return sent;
             }
-            Ok(n) => {
+            Ok(Ok(n)) => {
                 sent += n as u64;
                 if b.write_all(&buf[..n]).await.is_err() {
                     return sent;
                 }
             }
-            Err(_) => return sent,
+            Ok(Err(_)) => return sent,
         }
     }
 }
 
-/// Read from the client until a complete request is available.
-async fn read_request(stream: &mut TcpStream) -> std::io::Result<Option<Http>> {
+/// Read from the client within `timeout` until a complete request is available.
+async fn read_request(
+    stream: &mut TcpStream,
+    timeout: Duration,
+) -> Result<Option<Http>, ProxyError> {
+    tokio::time::timeout(timeout, read_request_loop(stream))
+        .await
+        .unwrap_or(Err(ProxyError::GatewayTimeout("request read timed out")))
+}
+
+/// Inner read loop buffered until `Http::parse` succeeds or rejects the input.
+async fn read_request_loop(stream: &mut TcpStream) -> Result<Option<Http>, ProxyError> {
     let mut buffer = Vec::with_capacity(4096);
     let mut chunk = [0u8; 4096];
 
     // Buffer incoming chunks until a complete HTTP request can be parsed.
     loop {
         match stream.read(&mut chunk).await {
-            Ok(0) => return Ok(None), // EOF before a usable request.
+            Ok(0) => {
+                if buffer.is_empty() {
+                    return Ok(None); // Clean EOF before any request bytes arrived.
+                }
+                return Err(ProxyError::BadRequest("incomplete HTTP request"));
+            }
             Ok(n) => {
                 buffer.extend_from_slice(&chunk[..n]);
                 if buffer.len() > MAX_REQUEST_BUFFER {
-                    return Err(io_err("request exceeds buffer limit"));
+                    return Err(ProxyError::BadRequest("request exceeds buffer limit"));
                 }
                 match crate::http::Http::parse(&buffer) {
                     Ok(http) => return Ok(Some(http)),
                     Err(crate::http::ParseError::TryAgain) => continue,
                     Err(crate::http::ParseError::Malformed) => {
-                        return Err(io_err("malformed HTTP request"))
+                        return Err(ProxyError::BadRequest("malformed HTTP request"));
                     }
                 }
             }
-            Err(e) => return Err(e),
+            Err(e) => return Err(ProxyError::ClientIo(e)),
         }
     }
 }
 
 /// Connect to the resolved host and port.
-async fn connect_to(target: &Target, port: u16) -> std::io::Result<TcpStream> {
+async fn connect_to(target: Target, port: u16) -> std::io::Result<TcpStream> {
     let addr = format!("{}:{}", target.host, port);
     TcpStream::connect(addr).await
 }
@@ -400,11 +550,6 @@ fn peer_label(stream: &TcpStream) -> std::io::Result<String> {
     stream.peer_addr().map(|a| a.to_string())
 }
 
-/// Construct an I/O error with a message.
-fn io_err(msg: &str) -> std::io::Error {
-    std::io::Error::new(std::io::ErrorKind::InvalidData, msg)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -484,7 +629,8 @@ mod tests {
 
         a_out.write_all(data).await.unwrap();
         drop(a_out);
-        let handle = tokio::spawn(async move { relay_a_to_b(a_in, b_out).await });
+        let handle =
+            tokio::spawn(async move { relay_a_to_b(a_in, b_out, IDLE_RELAY_TIMEOUT).await });
 
         let mut out_buf = Vec::new();
         b_in.read_to_end(&mut out_buf).await.unwrap();
@@ -505,7 +651,9 @@ mod tests {
 
         input_write.write_all(&combined).await.unwrap();
         drop(input_write);
-        let handle = tokio::spawn(async move { relay_b_to_a(input_read, output_write).await });
+        let handle = tokio::spawn(async move {
+            relay_b_to_a(input_read, output_write, IDLE_RELAY_TIMEOUT).await
+        });
 
         let mut out_buf = Vec::new();
         output_read.read_to_end(&mut out_buf).await.unwrap();
@@ -546,6 +694,7 @@ mod tests {
             client_write,
             false,
             sd_rx,
+            IDLE_RELAY_TIMEOUT,
         )
         .await;
         let received = client_read_task.await.unwrap();
@@ -574,6 +723,7 @@ mod tests {
                 client_write,
                 true,
                 sd_rx,
+                IDLE_RELAY_TIMEOUT,
             )
             .await
         });
@@ -630,6 +780,7 @@ mod tests {
             client_write,
             true,
             sd_rx,
+            IDLE_RELAY_TIMEOUT,
         )
         .await;
 
@@ -640,5 +791,297 @@ mod tests {
         assert_eq!(result.bytes_in, b"client-hello".len() as u64);
         assert_eq!(result.bytes_out, b"server-hello".len() as u64);
         assert_eq!(result.status, 0);
+    }
+
+    async fn spawn_proxy_client_pair(
+        timeouts: Timeouts,
+    ) -> (
+        TcpStream,
+        tokio::task::JoinHandle<std::io::Result<()>>,
+        watch::Sender<bool>,
+        std::sync::mpsc::Receiver<Entry>,
+    ) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (log_tx, log_rx) = std::sync::mpsc::channel();
+        let (sd_tx, sd_rx) = watch::channel(false);
+
+        let server_task = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            handle_client(stream, log_tx, sd_rx, timeouts).await
+        });
+
+        let client = TcpStream::connect(addr).await.unwrap();
+        (client, server_task, sd_tx, log_rx)
+    }
+
+    #[test]
+    fn timeout_constants_match_plan_defaults() {
+        assert_eq!(REQUEST_READ_TIMEOUT, std::time::Duration::from_secs(15));
+        assert_eq!(CONNECT_TIMEOUT, std::time::Duration::from_secs(10));
+        assert_eq!(IDLE_RELAY_TIMEOUT, std::time::Duration::from_secs(60));
+        assert_eq!(
+            Timeouts::default(),
+            Timeouts {
+                request_read: REQUEST_READ_TIMEOUT,
+                connect: CONNECT_TIMEOUT,
+                idle_relay: IDLE_RELAY_TIMEOUT,
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn send_error_response_writes_expected_http_format_and_shuts_down() {
+        let (mut client, mut server_side) = tokio::io::duplex(4096);
+        send_error_response(&mut server_side, 502, "Bad Gateway", "upstream failed")
+            .await
+            .unwrap();
+
+        let mut raw = Vec::new();
+        client.read_to_end(&mut raw).await.unwrap();
+        let text = String::from_utf8(raw).unwrap();
+        assert_eq!(
+            text,
+            "HTTP/1.1 502 Bad Gateway\r\n\
+             Content-Type: text/plain\r\n\
+             Content-Length: 15\r\n\
+             Connection: close\r\n\
+             \r\n\
+             upstream failed"
+        );
+    }
+
+    #[tokio::test]
+    async fn handle_client_returns_400_on_malformed_request() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (log_tx, _log_rx) = std::sync::mpsc::channel();
+        let (_sd_tx, sd_rx) = watch::channel(false);
+
+        let server_task = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            handle_client(stream, log_tx, sd_rx, Timeouts::default()).await
+        });
+
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        client.write_all(b"GARBAGE REQUEST\r\n\r\n").await.unwrap();
+
+        let mut raw = Vec::new();
+        client.read_to_end(&mut raw).await.unwrap();
+        server_task.await.unwrap().unwrap();
+
+        let text = String::from_utf8(raw).unwrap();
+        assert!(
+            text.starts_with("HTTP/1.1 400 Bad Request\r\n"),
+            "unexpected response: {text}"
+        );
+        assert!(text.contains("Connection: close\r\n"));
+    }
+
+    #[tokio::test]
+    async fn handle_client_returns_400_when_request_exceeds_max_buffer() {
+        let (mut client, server_task, _sd_tx, _log_rx) =
+            spawn_proxy_client_pair(Timeouts::default()).await;
+
+        let oversized = vec![b'A'; MAX_REQUEST_BUFFER + 16];
+        let _ = client.write_all(&oversized).await;
+
+        let mut raw = Vec::new();
+        client.read_to_end(&mut raw).await.unwrap();
+        server_task.await.unwrap().unwrap();
+
+        let text = String::from_utf8(raw).unwrap();
+        assert!(
+            text.starts_with("HTTP/1.1 400 Bad Request\r\n"),
+            "unexpected response: {text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn handle_client_returns_502_on_closed_target_port() {
+        // Bind and immediately drop a listener so the port is closed.
+        let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_port = closed.local_addr().unwrap().port();
+        drop(closed);
+
+        let (mut client, server_task, _sd_tx, _log_rx) =
+            spawn_proxy_client_pair(Timeouts::default()).await;
+
+        let req = format!(
+            "GET http://127.0.0.1:{closed_port}/test HTTP/1.1\r\n\
+             Host: 127.0.0.1:{closed_port}\r\n\r\n"
+        );
+        client.write_all(req.as_bytes()).await.unwrap();
+
+        let mut raw = Vec::new();
+        client.read_to_end(&mut raw).await.unwrap();
+        server_task.await.unwrap().unwrap();
+
+        let text = String::from_utf8(raw).unwrap();
+        assert!(
+            text.starts_with("HTTP/1.1 502 Bad Gateway\r\n"),
+            "unexpected response: {text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn handle_client_connect_returns_502_on_closed_target_port() {
+        let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_port = closed.local_addr().unwrap().port();
+        drop(closed);
+
+        let (mut client, server_task, _sd_tx, _log_rx) =
+            spawn_proxy_client_pair(Timeouts::default()).await;
+
+        let req = format!(
+            "CONNECT 127.0.0.1:{closed_port} HTTP/1.1\r\n\
+             Host: 127.0.0.1:{closed_port}\r\n\r\n"
+        );
+        client.write_all(req.as_bytes()).await.unwrap();
+
+        let mut raw = Vec::new();
+        client.read_to_end(&mut raw).await.unwrap();
+        server_task.await.unwrap().unwrap();
+
+        let text = String::from_utf8(raw).unwrap();
+        assert!(
+            text.starts_with("HTTP/1.1 502 Bad Gateway\r\n"),
+            "unexpected response: {text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn handle_client_returns_504_on_request_read_timeout() {
+        let timeouts = Timeouts {
+            request_read: std::time::Duration::from_millis(50),
+            ..Timeouts::default()
+        };
+        let (mut client, server_task, _sd_tx, _log_rx) = spawn_proxy_client_pair(timeouts).await;
+
+        // Send an incomplete request header and stall.
+        client.write_all(b"GET http://example.com/").await.unwrap();
+
+        let mut raw = Vec::new();
+        client.read_to_end(&mut raw).await.unwrap();
+        server_task.await.unwrap().unwrap();
+
+        let text = String::from_utf8(raw).unwrap();
+        assert!(
+            text.starts_with("HTTP/1.1 504 Gateway Timeout\r\n"),
+            "unexpected response: {text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn handle_client_returns_504_on_connect_timeout() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (log_tx, _log_rx) = std::sync::mpsc::channel();
+        let (_sd_tx, sd_rx) = watch::channel(false);
+        let timeouts = Timeouts {
+            connect: std::time::Duration::from_millis(50),
+            ..Timeouts::default()
+        };
+
+        let server_task = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            handle_client_inner(
+                stream,
+                log_tx,
+                sd_rx,
+                timeouts,
+                |_target, _port| std::future::pending::<std::io::Result<TcpStream>>(),
+            )
+            .await
+        });
+
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        client
+            .write_all(b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n")
+            .await
+            .unwrap();
+
+        let mut raw = Vec::new();
+        client.read_to_end(&mut raw).await.unwrap();
+        server_task.await.unwrap().unwrap();
+
+        let text = String::from_utf8(raw).unwrap();
+        assert!(
+            text.starts_with("HTTP/1.1 504 Gateway Timeout\r\n"),
+            "unexpected response: {text}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn relay_a_to_b_breaks_and_shuts_down_on_idle_timeout() {
+        let (a_in, mut a_out) = tokio::io::duplex(4096);
+        let (mut b_in, b_out) = tokio::io::duplex(4096);
+
+        a_out.write_all(b"partial").await.unwrap();
+        // Keep `a_out` open so `a_in` stalls after delivering "partial".
+        let handle =
+            tokio::spawn(async move { relay_a_to_b(a_in, b_out, IDLE_RELAY_TIMEOUT).await });
+
+        let mut out_buf = Vec::new();
+        b_in.read_to_end(&mut out_buf).await.unwrap();
+        let sent = handle.await.unwrap();
+        assert_eq!(sent, 7);
+        assert_eq!(out_buf, b"partial");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn relay_b_to_a_breaks_and_shuts_down_on_idle_timeout() {
+        let (input_read, mut input_write) = tokio::io::duplex(4096);
+        let (mut output_read, output_write) = tokio::io::duplex(4096);
+
+        input_write
+            .write_all(b"HTTP/1.1 200 OK\r\n\r\nchunk")
+            .await
+            .unwrap();
+        // Keep `input_write` open so `input_read` stalls.
+        let handle = tokio::spawn(async move {
+            relay_b_to_a(input_read, output_write, IDLE_RELAY_TIMEOUT).await
+        });
+
+        let mut out_buf = Vec::new();
+        output_read.read_to_end(&mut out_buf).await.unwrap();
+        let (bytes_out, status) = handle.await.unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(bytes_out, out_buf.len() as u64);
+        assert_eq!(out_buf, b"HTTP/1.1 200 OK\r\n\r\nchunk");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn relay_halves_connect_exits_on_idle_timeout_without_hanging() {
+        let (client_proxy_side, mut client_peer) = tokio::io::duplex(4096);
+        let (origin_proxy_side, _origin_peer) = tokio::io::duplex(4096);
+        let (client_read, client_write) = tokio::io::split(client_proxy_side);
+        let (origin_read, origin_write) = tokio::io::split(origin_proxy_side);
+        let (_sd_tx, sd_rx) = watch::channel(false);
+
+        let relay_fut = tokio::spawn(async move {
+            relay_halves(
+                origin_read,
+                origin_write,
+                client_read,
+                client_write,
+                true,
+                sd_rx,
+                IDLE_RELAY_TIMEOUT,
+            )
+            .await
+        });
+
+        let mut ack = [0u8; CONNECT_OK.len()];
+        client_peer.read_exact(&mut ack).await.unwrap();
+        assert_eq!(&ack, CONNECT_OK);
+
+        let mut trailing = Vec::new();
+        client_peer.read_to_end(&mut trailing).await.unwrap();
+        assert!(trailing.is_empty());
+
+        let res = relay_fut.await.unwrap();
+        assert_eq!(res.bytes_in, 0);
+        assert_eq!(res.bytes_out, 0);
     }
 }
