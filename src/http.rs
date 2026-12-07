@@ -85,20 +85,27 @@ impl Http {
         } else {
             &[]
         };
-        let content_length = parse_content_length(header_body)?;
-
-        // Rebuild headers with Host normalized, hop-by-hop headers dropped, and Connection closed.
-        let headers = rebuild_headers(header_body, &target, !is_connect)?;
+        let framing = parse_body_framing(header_body, is_connect)?;
 
         // The body starts right after the header block.
         let body_start = header_end + 4;
         let provided = &buffer[body_start..];
-        let body = match content_length {
-            0 => Vec::new(),
-            n if provided.len() >= n => provided[..n].to_vec(),
+        let (body, chunked_len) = match framing {
+            BodyFraming::ContentLength(0) => (Vec::new(), None),
+            BodyFraming::ContentLength(n) if provided.len() >= n => {
+                (provided[..n].to_vec(), None)
+            }
             // We know a body is expected, but it has not arrived yet.
-            _ => return Err(ParseError::TryAgain),
+            BodyFraming::ContentLength(_) => return Err(ParseError::TryAgain),
+            BodyFraming::Chunked => {
+                let decoded = parse_chunked_body(provided)?;
+                let len = decoded.len();
+                (decoded, Some(len))
+            }
         };
+
+        // Rebuild headers with Host normalized, hop-by-hop headers dropped, and Connection closed.
+        let headers = rebuild_headers(header_body, &target, !is_connect, chunked_len)?;
 
         Ok(Http {
             method,
@@ -260,22 +267,102 @@ fn split_host_port(authority: &[u8]) -> Result<(String, Option<Vec<u8>>), ParseE
     }
 }
 
-/// Parse the `Content-Length` header value, or 0 when absent.
-fn parse_content_length(header_body: &[u8]) -> Result<usize, ParseError> {
-    // Scan header lines for Content-Length and verify the digits parse cleanly.
+/// Inbound request body framing discovered from headers.
+enum BodyFraming {
+    ContentLength(usize),
+    Chunked,
+}
+
+/// Determine how the inbound request body is framed (`Content-Length` or `Transfer-Encoding: chunked`).
+///
+/// Rejects conflicting `Content-Length` + `Transfer-Encoding` headers, unsupported
+/// transfer codings, and `Transfer-Encoding` on `CONNECT` requests.
+fn parse_body_framing(header_body: &[u8], is_connect: bool) -> Result<BodyFraming, ParseError> {
+    let mut content_length: Option<usize> = None;
+    let mut is_chunked = false;
+
     for line in split_header_lines(header_body) {
-        if let Some(colon) = find_subsequence(line, b":") {
-            let key = &line[..colon];
-            if key.eq_ignore_ascii_case(b"content-length") {
-                let value = as_text(&line[colon + 1..]).trim();
-                if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
-                    return Err(ParseError::Malformed);
-                }
-                return value.parse::<usize>().map_err(|_| ParseError::Malformed);
+        let Some(colon) = find_subsequence(line, b":") else {
+            continue;
+        };
+        let key = line[..colon].trim_ascii();
+        if key.eq_ignore_ascii_case(b"content-length") {
+            let value = as_text(&line[colon + 1..]).trim();
+            if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(ParseError::Malformed);
             }
+            let parsed = value.parse::<usize>().map_err(|_| ParseError::Malformed)?;
+            if content_length.is_some_and(|prev| prev != parsed) {
+                return Err(ParseError::Malformed);
+            }
+            content_length = Some(parsed);
+        } else if key.eq_ignore_ascii_case(b"transfer-encoding") {
+            if is_connect {
+                return Err(ParseError::Malformed);
+            }
+            let value = as_text(&line[colon + 1..]).trim();
+            if !value.eq_ignore_ascii_case("chunked") {
+                return Err(ParseError::Malformed);
+            }
+            is_chunked = true;
         }
     }
-    Ok(0)
+
+    if is_chunked && content_length.is_some() {
+        return Err(ParseError::Malformed);
+    }
+
+    if is_chunked {
+        Ok(BodyFraming::Chunked)
+    } else {
+        Ok(BodyFraming::ContentLength(content_length.unwrap_or(0)))
+    }
+}
+
+/// Decode an HTTP/1.1 `Transfer-Encoding: chunked` body up to the terminating `0` chunk
+/// and optional trailer section.
+fn parse_chunked_body(input: &[u8]) -> Result<Vec<u8>, ParseError> {
+    let mut out = Vec::new();
+    let mut pos = 0;
+
+    loop {
+        let rest = &input[pos..];
+        let line_end = find_subsequence(rest, b"\r\n").ok_or(ParseError::TryAgain)?;
+        let size_line = &rest[..line_end];
+
+        // Strip optional chunk extensions (`;ext=val`) and OWS around the hex chunk size.
+        let size_part = take_until(size_line, b";").unwrap_or(size_line);
+        let size_str = std::str::from_utf8(size_part)
+            .map_err(|_| ParseError::Malformed)?
+            .trim_matches(|c| c == ' ' || c == '\t');
+        if size_str.is_empty() || !size_str.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(ParseError::Malformed);
+        }
+        let chunk_size = usize::from_str_radix(size_str, 16).map_err(|_| ParseError::Malformed)?;
+
+        pos += line_end + 2;
+
+        if chunk_size == 0 {
+            let after_zero = &input[pos..];
+            if after_zero.starts_with(b"\r\n") || find_subsequence(after_zero, b"\r\n\r\n").is_some()
+            {
+                return Ok(out);
+            }
+            return Err(ParseError::TryAgain);
+        }
+
+        let needed = chunk_size.checked_add(2).ok_or(ParseError::Malformed)?;
+        let data_and_crlf = input.get(pos..).ok_or(ParseError::TryAgain)?;
+        if data_and_crlf.len() < needed {
+            return Err(ParseError::TryAgain);
+        }
+        if &data_and_crlf[chunk_size..needed] != b"\r\n" {
+            return Err(ParseError::Malformed);
+        }
+
+        out.extend_from_slice(&data_and_crlf[..chunk_size]);
+        pos += needed;
+    }
 }
 
 /// Split a header block into individual header lines.
@@ -297,11 +384,13 @@ fn split_header_lines(block: &[u8]) -> Vec<&[u8]> {
 }
 
 /// Rebuild the header block, removing hop-by-hop headers, normalizing Host,
-/// and optionally forcing Connection closed for direct HTTP requests.
+/// optionally emitting `Content-Length` for de-chunked bodies, and optionally
+/// forcing Connection closed for direct HTTP requests.
 fn rebuild_headers(
     header_body: &[u8],
     target: &Target,
     force_connection_close: bool,
+    chunked_content_length: Option<usize>,
 ) -> Result<Vec<u8>, ParseError> {
     // Keep the explicit port in Host if the client sent one.
     let host_header = match &target.port {
@@ -348,9 +437,14 @@ fn rebuild_headers(
         out.extend_from_slice(b"\r\n");
     }
 
-    // Add Host if the client omitted it, then append Connection close for direct HTTP.
+    // Add Host if the client omitted it, emit Content-Length for de-chunked bodies,
+    // then append Connection close for direct HTTP.
     if !saw_host {
         out.extend_from_slice(host_header.as_bytes());
+    }
+
+    if let Some(len) = chunked_content_length {
+        out.extend_from_slice(format!("Content-Length: {len}\r\n").as_bytes());
     }
 
     if force_connection_close {
@@ -506,5 +600,88 @@ mod tests {
     fn reports_try_again_for_incomplete_body() {
         let partial = b"POST http://x/y HTTP/1.1\r\nHost: x\r\nContent-Length: 100\r\n\r\n";
         assert!(matches!(Http::parse(partial), Err(ParseError::TryAgain)));
+    }
+
+    #[test]
+    fn parses_chunked_post_body_and_rewrites_framing_to_content_length() {
+        let raw = b"POST http://example.com/upload HTTP/1.1\r\n\
+                    Host: example.com\r\n\
+                    Transfer-Encoding: Chunked\r\n\
+                    Content-Type: text/plain\r\n\r\n\
+                    5\r\n\
+                    hello\r\n\
+                    6\r\n\
+                    \x20world\r\n\
+                    0\r\n\r\n";
+        let http = Http::parse(raw).expect("parsed chunked request");
+        assert_eq!(http.method, "POST");
+        assert_eq!(http.request_line, b"POST /upload HTTP/1.1".as_slice());
+        assert_eq!(http.body, b"hello world".as_slice());
+
+        let lowered: Vec<u8> = http.headers.iter().map(|b| b.to_ascii_lowercase()).collect();
+        assert!(find_subsequence(&lowered, b"transfer-encoding").is_none());
+        assert!(find_subsequence(&http.headers, b"Content-Length: 11\r\n").is_some());
+        assert!(find_subsequence(&http.headers, b"Connection: close\r\n").is_some());
+    }
+
+    #[test]
+    fn parses_empty_chunked_body_and_chunk_extensions_and_trailers() {
+        let empty = b"POST http://example.com/empty HTTP/1.1\r\n\
+                      Host: example.com\r\n\
+                      Transfer-Encoding: chunked\r\n\r\n\
+                      0\r\n\r\n";
+        let http_empty = Http::parse(empty).expect("parsed empty chunked");
+        assert!(http_empty.body.is_empty());
+        assert!(find_subsequence(&http_empty.headers, b"Content-Length: 0\r\n").is_some());
+
+        let with_ext_and_trailer = b"POST http://example.com/ext HTTP/1.1\r\n\
+                                     Host: example.com\r\n\
+                                     Transfer-Encoding: chunked\r\n\r\n\
+                                     3;ext=1\r\n\
+                                     abc\r\n\
+                                     0\r\n\
+                                     X-Trailer: done\r\n\r\n";
+        let http_ext = Http::parse(with_ext_and_trailer).expect("parsed chunked with ext+trailer");
+        assert_eq!(http_ext.body, b"abc".as_slice());
+        assert!(find_subsequence(&http_ext.headers, b"Content-Length: 3\r\n").is_some());
+    }
+
+    #[test]
+    fn reports_try_again_for_incomplete_chunked_bodies() {
+        for partial in [
+            b"POST http://x/y HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n".as_slice(),
+            b"POST http://x/y HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhel".as_slice(),
+            b"POST http://x/y HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n".as_slice(),
+            b"POST http://x/y HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n".as_slice(),
+            b"POST http://x/y HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nX-Trailer: 1\r\n".as_slice(),
+        ] {
+            assert!(
+                matches!(Http::parse(partial), Err(ParseError::TryAgain)),
+                "expected TryAgain for {:?}",
+                String::from_utf8_lossy(partial)
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_malformed_chunked_bodies_and_conflicting_framing_headers() {
+        for bad in [
+            // Invalid hex size
+            b"POST http://x/y HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\nZZ\r\n\r\n".as_slice(),
+            // Missing CRLF after chunk payload
+            b"POST http://x/y HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabcXX0\r\n\r\n".as_slice(),
+            // Both Transfer-Encoding and Content-Length (request smuggling guard)
+            b"POST http://x/y HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n0\r\n\r\n".as_slice(),
+            // Unsupported Transfer-Encoding
+            b"POST http://x/y HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: gzip\r\n\r\n".as_slice(),
+            // CONNECT with Transfer-Encoding
+            b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n".as_slice(),
+        ] {
+            assert!(
+                matches!(Http::parse(bad), Err(ParseError::Malformed)),
+                "expected Malformed for {:?}",
+                String::from_utf8_lossy(bad)
+            );
+        }
     }
 }

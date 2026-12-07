@@ -1742,4 +1742,64 @@ mod tests {
 
         drop(origin);
     }
+
+    #[tokio::test]
+    async fn handle_client_forwards_chunked_post_request_end_to_end() {
+        let origin = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin_port = origin.local_addr().unwrap().port();
+        let origin_task = tokio::spawn(async move {
+            let (mut sock, _) = origin.accept().await.unwrap();
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 512];
+            loop {
+                let n = sock.read(&mut chunk).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+                if let Some(hdr_end) = crate::http::find_subsequence(&buf, b"\r\n\r\n") {
+                    let body_len = buf.len() - (hdr_end + 4);
+                    if body_len >= 11 {
+                        break;
+                    }
+                }
+            }
+            sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                .await
+                .unwrap();
+            let _ = sock.shutdown().await;
+            buf
+        });
+
+        let (mut client, server_task, _sd_tx, log_rx, _stats) =
+            spawn_proxy_client_pair(Timeouts::default()).await;
+
+        let req = format!(
+            "POST http://127.0.0.1:{origin_port}/chunked HTTP/1.1\r\n\
+             Host: 127.0.0.1:{origin_port}\r\n\
+             Transfer-Encoding: chunked\r\n\r\n\
+             5\r\nhello\r\n\
+             6\r\n world\r\n\
+             0\r\n\r\n"
+        );
+        client.write_all(req.as_bytes()).await.unwrap();
+
+        let mut resp = Vec::new();
+        client.read_to_end(&mut resp).await.unwrap();
+        let origin_received = origin_task.await.unwrap();
+        server_task.await.unwrap().unwrap();
+
+        let origin_text = String::from_utf8(origin_received).unwrap();
+        assert!(origin_text.starts_with("POST /chunked HTTP/1.1\r\n"));
+        assert!(origin_text.contains("Content-Length: 11\r\n"));
+        assert!(!origin_text.to_ascii_lowercase().contains("transfer-encoding"));
+        assert!(origin_text.ends_with("\r\n\r\nhello world"));
+        assert!(String::from_utf8(resp).unwrap().ends_with("ok"));
+
+        let entries: Vec<Entry> = log_rx.try_iter().collect();
+        assert_eq!(entries.len(), 2);
+        assert!(entries[1].is_terminal);
+        assert_eq!(entries[1].status, 200);
+        assert_eq!(entries[1].outcome, "ok");
+    }
 }
