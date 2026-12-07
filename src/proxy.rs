@@ -4,10 +4,13 @@
 //! the target server, forwards the request or opens a CONNECT tunnel, relays
 //! bytes until the connection closes or shutdown triggers, and logs the result.
 
+use crate::filter::{FilterConfig, strip_ipv6_brackets};
 use crate::http::{Http, Target};
-use crate::logger::{Entry, LogSender, local_time, now_ms};
+use crate::logger::{ConnectionStats, Entry, LogSender, local_time, now_ms};
 use std::future::Future;
-use std::time::Duration;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::watch;
@@ -52,6 +55,8 @@ const MAX_REQUEST_BUFFER: usize = 1 << 20;
 enum ProxyError {
     /// Request was malformed or exceeded `MAX_REQUEST_BUFFER` (`400 Bad Request`).
     BadRequest(&'static str),
+    /// Request was blocked by port, domain/IP, or SSRF policy (`403 Forbidden`).
+    Forbidden(String),
     /// Upstream connection or write failed (`502 Bad Gateway`).
     BadGateway(String),
     /// Reading client request or connecting upstream timed out (`504 Gateway Timeout`).
@@ -60,13 +65,14 @@ enum ProxyError {
     ClientIo(std::io::Error),
 }
 
-/// Send a plain-text HTTP error response and shut down the client write half.
+/// Send a plain-text HTTP error response, shut down the client write half, and
+/// return the number of bytes sent on success.
 async fn send_error_response<W>(
     stream: &mut W,
     status: u16,
     reason: &str,
     msg: &str,
-) -> std::io::Result<()>
+) -> std::io::Result<usize>
 where
     W: tokio::io::AsyncWrite + Unpin,
 {
@@ -81,26 +87,96 @@ where
     );
     stream.write_all(response.as_bytes()).await?;
     stream.flush().await?;
-    stream.shutdown().await
+    stream.shutdown().await?;
+    Ok(response.len())
 }
 
-/// Map a [`ProxyError`] to an HTTP error response when applicable.
-async fn handle_proxy_error(stream: &mut TcpStream, err: ProxyError) -> std::io::Result<()> {
-    match err {
-        ProxyError::BadRequest(msg) => {
-            let _ = send_error_response(stream, 400, "Bad Request", msg).await;
-            Ok(())
+/// Shared request metadata used to emit consistent start and terminal log entries.
+struct RequestMeta {
+    client: String,
+    host: String,
+    port: u16,
+    protocol: &'static str,
+    method: String,
+    path: String,
+    started: Instant,
+}
+
+impl RequestMeta {
+    fn unparsed(client: String, started: Instant) -> Self {
+        Self {
+            client,
+            host: "-".to_string(),
+            port: 0,
+            protocol: "HTTP",
+            method: "-".to_string(),
+            path: "-".to_string(),
+            started,
         }
-        ProxyError::BadGateway(msg) => {
-            let _ = send_error_response(stream, 502, "Bad Gateway", &msg).await;
-            Ok(())
-        }
-        ProxyError::GatewayTimeout(msg) => {
-            let _ = send_error_response(stream, 504, "Gateway Timeout", msg).await;
-            Ok(())
-        }
-        ProxyError::ClientIo(e) => Err(e),
     }
+
+    fn emit(
+        &self,
+        log_tx: &LogSender,
+        bytes_in: u64,
+        bytes_out: u64,
+        status: u16,
+        outcome: &'static str,
+        is_terminal: bool,
+    ) {
+        let _ = log_tx.send(Entry {
+            timestamp_ms: now_ms(),
+            local_time: local_time(),
+            client: self.client.clone(),
+            host: self.host.clone(),
+            port: self.port,
+            protocol: self.protocol,
+            method: self.method.clone(),
+            path: self.path.clone(),
+            bytes_in,
+            bytes_out,
+            status,
+            duration_ms: self.started.elapsed().as_millis() as u64,
+            outcome,
+            is_terminal,
+        });
+    }
+}
+
+/// Map a [`ProxyError`] to an HTTP error response when applicable and log a terminal [`Entry`].
+async fn handle_proxy_error(
+    stream: &mut TcpStream,
+    log_tx: &LogSender,
+    meta: &RequestMeta,
+    bytes_in: u64,
+    err: ProxyError,
+    connect_phase: bool,
+) -> std::io::Result<()> {
+    let (status, reason, msg, outcome) = match err {
+        ProxyError::BadRequest(msg) => (400, "Bad Request", msg.to_string(), "bad_request"),
+        ProxyError::Forbidden(msg) => (403, "Forbidden", msg, "blocked"),
+        ProxyError::BadGateway(msg) => (
+            502,
+            "Bad Gateway",
+            msg,
+            if connect_phase {
+                "connect_failed"
+            } else {
+                "upstream_error"
+            },
+        ),
+        ProxyError::GatewayTimeout(msg) => (504, "Gateway Timeout", msg.to_string(), "timeout"),
+        ProxyError::ClientIo(e) => {
+            meta.emit(log_tx, bytes_in, 0, 0, "client_error", true);
+            return Err(e);
+        }
+    };
+
+    let bytes_out = send_error_response(stream, status, reason, &msg)
+        .await
+        .unwrap_or(0) as u64;
+    meta.emit(log_tx, bytes_in, bytes_out, status, outcome, true);
+    Ok(())
 }
 
 /// Wait until the shutdown watch channel signals true or closes.
@@ -125,8 +201,19 @@ pub async fn handle_client(
     log_tx: LogSender,
     shutdown: watch::Receiver<bool>,
     timeouts: Timeouts,
+    stats: Arc<ConnectionStats>,
+    filter: Arc<FilterConfig>,
 ) -> std::io::Result<()> {
-    handle_client_inner(stream, log_tx, shutdown, timeouts, connect_to).await
+    handle_client_inner(
+        stream,
+        log_tx,
+        shutdown,
+        timeouts,
+        stats,
+        filter,
+        connect_with_filter,
+    )
+    .await
 }
 
 /// Core client handler parameterized over the upstream connector for testing.
@@ -135,20 +222,25 @@ async fn handle_client_inner<F, Fut>(
     log_tx: LogSender,
     mut shutdown: watch::Receiver<bool>,
     timeouts: Timeouts,
+    stats: Arc<ConnectionStats>,
+    filter: Arc<FilterConfig>,
     connect_fn: F,
 ) -> std::io::Result<()>
 where
-    F: FnOnce(Target, u16) -> Fut,
-    Fut: Future<Output = std::io::Result<TcpStream>>,
+    F: FnOnce(Target, u16, Arc<FilterConfig>) -> Fut,
+    Fut: Future<Output = Result<TcpStream, ProxyError>>,
 {
+    let started = Instant::now();
+    let _conn_guard = stats.enter();
     let client = peer_label(&stream)?;
+    let pre_meta = RequestMeta::unparsed(client.clone(), started);
 
     // Read and parse the inbound request, stopping early on shutdown.
     let request = tokio::select! {
         res = read_request(&mut stream, timeouts.request_read) => match res {
             Ok(Some(req)) => req,
             Ok(None) => return Ok(()), // Client connected but sent nothing usable.
-            Err(err) => return handle_proxy_error(&mut stream, err).await,
+            Err(err) => return handle_proxy_error(&mut stream, &log_tx, &pre_meta, 0, err, false).await,
         },
         () = wait_for_shutdown(&mut shutdown) => return Ok(()),
     };
@@ -156,25 +248,70 @@ where
     let is_connect = request.method.eq_ignore_ascii_case("CONNECT");
 
     // Count inbound bytes from the request line, headers, body, and line break.
-    let bytes_in = request.request_line.len() + request.headers.len() + request.body.len() + 2;
+    let initial_bytes_in =
+        (request.request_line.len() + request.headers.len() + request.body.len() + 2) as u64;
 
-    // Connect to the target server within connect timeout, stopping early on shutdown.
     let target = request.target.clone();
     let port = target.effective_port(is_connect);
+    let path = request_path(&request);
+    let mut meta = RequestMeta {
+        client,
+        host: request.target.host.clone(),
+        port,
+        protocol: if is_connect { "TLS" } else { "HTTP" },
+        method: request.method.clone(),
+        path,
+        started,
+    };
+
+    // Enforce CONNECT port allowlist and target host/IP rules before DNS resolution.
+    if is_connect && !filter.is_connect_port_allowed(port) {
+        return handle_proxy_error(
+            &mut stream,
+            &log_tx,
+            &meta,
+            initial_bytes_in,
+            ProxyError::Forbidden(format!("CONNECT port {port} is not allowed")),
+            false,
+        )
+        .await;
+    }
+
+    if let Some(reason) = filter.check_target_host(&target.host) {
+        return handle_proxy_error(
+            &mut stream,
+            &log_tx,
+            &meta,
+            initial_bytes_in,
+            ProxyError::Forbidden(reason),
+            false,
+        )
+        .await;
+    }
+
+    // Resolve and connect to the target server within connect timeout, stopping early on shutdown.
     let mut outbound = tokio::select! {
-        res = tokio::time::timeout(timeouts.connect, connect_fn(target, port)) => match res {
+        res = tokio::time::timeout(timeouts.connect, connect_fn(target, port, filter)) => match res {
             Ok(Ok(conn)) => conn,
-            Ok(Err(e)) => {
+            Ok(Err(err)) => {
                 return handle_proxy_error(
                     &mut stream,
-                    ProxyError::BadGateway(format!("upstream connection failed: {e}")),
+                    &log_tx,
+                    &meta,
+                    initial_bytes_in,
+                    err,
+                    true,
                 )
                 .await;
             }
             Err(_) => {
                 return handle_proxy_error(
                     &mut stream,
+                    &log_tx,
+                    &meta,
+                    initial_bytes_in,
                     ProxyError::GatewayTimeout("upstream connect timed out"),
+                    true,
                 )
                 .await;
             }
@@ -188,31 +325,21 @@ where
         if let Err(e) = outbound.write_all(&req_bytes).await {
             return handle_proxy_error(
                 &mut stream,
+                &log_tx,
+                &meta,
+                initial_bytes_in,
                 ProxyError::BadGateway(format!("upstream write failed: {e}")),
+                false,
             )
             .await;
         }
     }
 
     // Capture the destination port for logging before we split the sockets.
-    let destination_port = outbound.peer_addr().ok().map(|a| a.port()).unwrap_or(port);
-    let path = request_path(&request);
+    meta.port = outbound.peer_addr().ok().map(|a| a.port()).unwrap_or(port);
 
     // Log the request right away so long-lived CONNECT tunnels show up immediately.
-    let request_entry = Entry {
-        timestamp_ms: now_ms(),
-        local_time: local_time(),
-        client: client.clone(),
-        host: request.target.host.clone(),
-        port: destination_port,
-        protocol: if is_connect { "TLS" } else { "HTTP" },
-        method: request.method.clone(),
-        path: path.clone(),
-        bytes_in: bytes_in as u64,
-        bytes_out: 0,
-        status: 0,
-    };
-    let _ = log_tx.send(request_entry);
+    meta.emit(&log_tx, initial_bytes_in, 0, 0, "started", false);
 
     // Split both sockets, relay traffic in both directions, and log completion.
     let relay_result = relay_streams(
@@ -224,21 +351,23 @@ where
     )
     .await;
 
-    // Log the completed request with final byte counts and HTTP status.
-    let response_entry = Entry {
-        timestamp_ms: now_ms(),
-        local_time: local_time(),
-        client,
-        host: request.target.host,
-        port: destination_port,
-        protocol: if is_connect { "TLS" } else { "HTTP" },
-        method: request.method,
-        path,
-        bytes_in: relay_result.bytes_in,
-        bytes_out: relay_result.bytes_out,
-        status: relay_result.status,
+    let outcome = if relay_result.connect_ok_failed {
+        "client_error"
+    } else if !is_connect && relay_result.status == 0 && relay_result.bytes_out == 0 {
+        "upstream_error"
+    } else {
+        "ok"
     };
-    let _ = log_tx.send(response_entry);
+
+    // Log the completed request with final byte counts, status, duration, and outcome.
+    meta.emit(
+        &log_tx,
+        initial_bytes_in + relay_result.bytes_in,
+        relay_result.bytes_out,
+        relay_result.status,
+        outcome,
+        true,
+    );
     Ok(())
 }
 
@@ -247,6 +376,7 @@ struct RelayResult {
     bytes_in: u64,
     bytes_out: u64,
     status: u16,
+    connect_ok_failed: bool,
 }
 
 /// Split both sockets and relay traffic between client and origin.
@@ -301,6 +431,7 @@ where
                 bytes_in: 0,
                 bytes_out: 0,
                 status: 0,
+                connect_ok_failed: true,
             };
         }
         let _ = client_write.flush().await;
@@ -322,12 +453,12 @@ where
                 client_task.abort();
                 let (bytes_out, status) = origin_task.await.unwrap_or((0, 0));
                 let bytes_in = client_task.await.unwrap_or(0);
-                RelayResult { bytes_in, bytes_out, status }
+                RelayResult { bytes_in, bytes_out, status, connect_ok_failed: false }
             }
             (origin_res, client_res) = async { tokio::join!(&mut origin_task, &mut client_task) } => {
                 let (bytes_out, status) = origin_res.unwrap_or((0, 0));
                 let bytes_in = client_res.unwrap_or(0);
-                RelayResult { bytes_in, bytes_out, status }
+                RelayResult { bytes_in, bytes_out, status, connect_ok_failed: false }
             }
         }
     } else {
@@ -340,11 +471,11 @@ where
             () = wait_for_shutdown(&mut shutdown) => {
                 origin_task.abort();
                 let (bytes_out, status) = origin_task.await.unwrap_or((0, 0));
-                RelayResult { bytes_in: 0, bytes_out, status }
+                RelayResult { bytes_in: 0, bytes_out, status, connect_ok_failed: false }
             }
             origin_res = &mut origin_task => {
                 let (bytes_out, status) = origin_res.unwrap_or((0, 0));
-                RelayResult { bytes_in: 0, bytes_out, status }
+                RelayResult { bytes_in: 0, bytes_out, status, connect_ok_failed: false }
             }
         }
     }
@@ -458,10 +589,51 @@ async fn read_request_loop(stream: &mut TcpStream) -> Result<Option<Http>, Proxy
     }
 }
 
-/// Connect to the resolved host and port.
-async fn connect_to(target: Target, port: u16) -> std::io::Result<TcpStream> {
-    let addr = format!("{}:{}", target.host, port);
-    TcpStream::connect(addr).await
+/// Validate all DNS-resolved socket addresses against filter rules and SSRF policy.
+fn filter_resolved_addrs(
+    addrs: impl IntoIterator<Item = SocketAddr>,
+    filter: &FilterConfig,
+) -> Result<Vec<SocketAddr>, ProxyError> {
+    let mut allowed = Vec::new();
+    for addr in addrs {
+        if let Some(reason) = filter.check_resolved_ip(addr.ip()) {
+            return Err(ProxyError::Forbidden(reason));
+        }
+        allowed.push(addr);
+    }
+    if allowed.is_empty() {
+        return Err(ProxyError::BadGateway(
+            "DNS resolution returned no addresses".to_string(),
+        ));
+    }
+    Ok(allowed)
+}
+
+/// Resolve the target host, validate every resolved IP against filter/SSRF rules,
+/// and dial the already-resolved [`SocketAddr`]s to prevent DNS rebinding.
+async fn connect_with_filter(
+    target: Target,
+    port: u16,
+    filter: Arc<FilterConfig>,
+) -> Result<TcpStream, ProxyError> {
+    let host = strip_ipv6_brackets(&target.host);
+    let resolved = tokio::net::lookup_host((host, port))
+        .await
+        .map_err(|e| ProxyError::BadGateway(format!("upstream connection failed: {e}")))?;
+    let addrs = filter_resolved_addrs(resolved, &filter)?;
+
+    let mut last_err = None;
+    for addr in addrs {
+        match TcpStream::connect(addr).await {
+            Ok(stream) => return Ok(stream),
+            Err(e) => last_err = Some(e),
+        }
+    }
+
+    let err = last_err.expect("filter_resolved_addrs guarantees at least one address");
+    Err(ProxyError::BadGateway(format!(
+        "upstream connection failed: {err}"
+    )))
 }
 
 /// Combine the request line, headers, and body for the origin server.
@@ -800,19 +972,35 @@ mod tests {
         tokio::task::JoinHandle<std::io::Result<()>>,
         watch::Sender<bool>,
         std::sync::mpsc::Receiver<Entry>,
+        Arc<ConnectionStats>,
+    ) {
+        spawn_proxy_client_pair_with_filter(timeouts, Arc::new(FilterConfig::allow_all())).await
+    }
+
+    async fn spawn_proxy_client_pair_with_filter(
+        timeouts: Timeouts,
+        filter: Arc<FilterConfig>,
+    ) -> (
+        TcpStream,
+        tokio::task::JoinHandle<std::io::Result<()>>,
+        watch::Sender<bool>,
+        std::sync::mpsc::Receiver<Entry>,
+        Arc<ConnectionStats>,
     ) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let (log_tx, log_rx) = std::sync::mpsc::channel();
         let (sd_tx, sd_rx) = watch::channel(false);
+        let stats = Arc::new(ConnectionStats::new());
+        let stats_clone = stats.clone();
 
         let server_task = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
-            handle_client(stream, log_tx, sd_rx, timeouts).await
+            handle_client(stream, log_tx, sd_rx, timeouts, stats_clone, filter).await
         });
 
         let client = TcpStream::connect(addr).await.unwrap();
-        (client, server_task, sd_tx, log_rx)
+        (client, server_task, sd_tx, log_rx, stats)
     }
 
     #[test]
@@ -857,10 +1045,19 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let (log_tx, _log_rx) = std::sync::mpsc::channel();
         let (_sd_tx, sd_rx) = watch::channel(false);
+        let stats = Arc::new(ConnectionStats::new());
 
         let server_task = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
-            handle_client(stream, log_tx, sd_rx, Timeouts::default()).await
+            handle_client(
+                stream,
+                log_tx,
+                sd_rx,
+                Timeouts::default(),
+                stats,
+                Arc::new(FilterConfig::allow_all()),
+            )
+            .await
         });
 
         let mut client = TcpStream::connect(addr).await.unwrap();
@@ -880,7 +1077,7 @@ mod tests {
 
     #[tokio::test]
     async fn handle_client_returns_400_when_request_exceeds_max_buffer() {
-        let (mut client, server_task, _sd_tx, _log_rx) =
+        let (mut client, server_task, _sd_tx, _log_rx, _stats) =
             spawn_proxy_client_pair(Timeouts::default()).await;
 
         let oversized = vec![b'A'; MAX_REQUEST_BUFFER + 16];
@@ -904,7 +1101,7 @@ mod tests {
         let closed_port = closed.local_addr().unwrap().port();
         drop(closed);
 
-        let (mut client, server_task, _sd_tx, _log_rx) =
+        let (mut client, server_task, _sd_tx, _log_rx, _stats) =
             spawn_proxy_client_pair(Timeouts::default()).await;
 
         let req = format!(
@@ -930,7 +1127,7 @@ mod tests {
         let closed_port = closed.local_addr().unwrap().port();
         drop(closed);
 
-        let (mut client, server_task, _sd_tx, _log_rx) =
+        let (mut client, server_task, _sd_tx, _log_rx, _stats) =
             spawn_proxy_client_pair(Timeouts::default()).await;
 
         let req = format!(
@@ -956,7 +1153,8 @@ mod tests {
             request_read: std::time::Duration::from_millis(50),
             ..Timeouts::default()
         };
-        let (mut client, server_task, _sd_tx, _log_rx) = spawn_proxy_client_pair(timeouts).await;
+        let (mut client, server_task, _sd_tx, _log_rx, _stats) =
+            spawn_proxy_client_pair(timeouts).await;
 
         // Send an incomplete request header and stall.
         client.write_all(b"GET http://example.com/").await.unwrap();
@@ -976,8 +1174,9 @@ mod tests {
     async fn handle_client_returns_504_on_connect_timeout() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let (log_tx, _log_rx) = std::sync::mpsc::channel();
+        let (log_tx, log_rx) = std::sync::mpsc::channel();
         let (_sd_tx, sd_rx) = watch::channel(false);
+        let stats = Arc::new(ConnectionStats::new());
         let timeouts = Timeouts {
             connect: std::time::Duration::from_millis(50),
             ..Timeouts::default()
@@ -990,7 +1189,9 @@ mod tests {
                 log_tx,
                 sd_rx,
                 timeouts,
-                |_target, _port| std::future::pending::<std::io::Result<TcpStream>>(),
+                stats,
+                Arc::new(FilterConfig::default()),
+                |_target, _port, _filter| std::future::pending::<Result<TcpStream, ProxyError>>(),
             )
             .await
         });
@@ -1010,6 +1211,14 @@ mod tests {
             text.starts_with("HTTP/1.1 504 Gateway Timeout\r\n"),
             "unexpected response: {text}"
         );
+
+        let entries: Vec<Entry> = log_rx.try_iter().collect();
+        assert_eq!(entries.len(), 1);
+        assert!(entries[0].is_terminal);
+        assert_eq!(entries[0].status, 504);
+        assert_eq!(entries[0].outcome, "timeout");
+        assert_eq!(entries[0].host, "example.com");
+        assert_eq!(entries[0].port, 443);
     }
 
     #[tokio::test(start_paused = true)]
@@ -1083,5 +1292,454 @@ mod tests {
         let res = relay_fut.await.unwrap();
         assert_eq!(res.bytes_in, 0);
         assert_eq!(res.bytes_out, 0);
+    }
+
+    #[tokio::test]
+    async fn handle_client_logs_started_and_terminal_entries_for_http_ok_and_tracks_stats() {
+        let origin = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin_addr = origin.local_addr().unwrap();
+        let origin_task = tokio::spawn(async move {
+            let (mut sock, _) = origin.accept().await.unwrap();
+            let mut req_buf = [0u8; 1024];
+            let _ = sock.read(&mut req_buf).await.unwrap();
+            sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi")
+                .await
+                .unwrap();
+            let _ = sock.shutdown().await;
+        });
+
+        let (mut client, server_task, _sd_tx, log_rx, stats) =
+            spawn_proxy_client_pair(Timeouts::default()).await;
+
+        let req = format!(
+            "GET http://127.0.0.1:{}/hello HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n",
+            origin_addr.port(),
+            origin_addr.port()
+        );
+        client.write_all(req.as_bytes()).await.unwrap();
+
+        let mut resp = Vec::new();
+        client.read_to_end(&mut resp).await.unwrap();
+        origin_task.await.unwrap();
+        server_task.await.unwrap().unwrap();
+
+        assert_eq!(stats.active(), 0);
+        assert_eq!(stats.peak(), 1);
+
+        let entries: Vec<Entry> = log_rx.try_iter().collect();
+        assert_eq!(entries.len(), 2, "expected started + terminal entries: {entries:?}");
+
+        assert!(!entries[0].is_terminal);
+        assert_eq!(entries[0].outcome, "started");
+        assert_eq!(entries[0].status, 0);
+
+        assert!(entries[1].is_terminal);
+        assert_eq!(entries[1].outcome, "ok");
+        assert_eq!(entries[1].status, 200);
+        assert_eq!(entries[1].protocol, "HTTP");
+        assert_eq!(entries[1].host, "127.0.0.1");
+        assert_eq!(entries[1].port, origin_addr.port());
+        assert!(entries[1].bytes_in > 0);
+        assert_eq!(entries[1].bytes_out, resp.len() as u64);
+    }
+
+    #[tokio::test]
+    async fn handle_client_logs_terminal_entry_for_connect_tunnel() {
+        let origin = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin_addr = origin.local_addr().unwrap();
+        let origin_task = tokio::spawn(async move {
+            let (mut sock, _) = origin.accept().await.unwrap();
+            let mut got = Vec::new();
+            sock.read_to_end(&mut got).await.unwrap();
+            sock.write_all(b"pong").await.unwrap();
+            let _ = sock.shutdown().await;
+            got
+        });
+
+        let (mut client, server_task, _sd_tx, log_rx, _stats) =
+            spawn_proxy_client_pair(Timeouts::default()).await;
+
+        let req = format!(
+            "CONNECT 127.0.0.1:{0} HTTP/1.1\r\nHost: 127.0.0.1:{0}\r\n\r\n",
+            origin_addr.port()
+        );
+        client.write_all(req.as_bytes()).await.unwrap();
+
+        let mut ack = [0u8; CONNECT_OK.len()];
+        client.read_exact(&mut ack).await.unwrap();
+        assert_eq!(&ack, CONNECT_OK);
+
+        client.write_all(b"ping").await.unwrap();
+        let _ = client.shutdown().await;
+
+        let mut resp = Vec::new();
+        client.read_to_end(&mut resp).await.unwrap();
+        assert_eq!(resp, b"pong");
+        assert_eq!(origin_task.await.unwrap(), b"ping");
+        server_task.await.unwrap().unwrap();
+
+        let entries: Vec<Entry> = log_rx.try_iter().collect();
+        assert_eq!(entries.len(), 2);
+        assert!(!entries[0].is_terminal);
+        assert_eq!(entries[0].outcome, "started");
+
+        assert!(entries[1].is_terminal);
+        assert_eq!(entries[1].protocol, "TLS");
+        assert_eq!(entries[1].method, "CONNECT");
+        assert_eq!(entries[1].status, 0);
+        assert_eq!(entries[1].outcome, "ok");
+        assert!(entries[1].bytes_in >= 4);
+        assert_eq!(entries[1].bytes_out, 4);
+    }
+
+    #[tokio::test]
+    async fn handle_client_logs_terminal_entries_for_400_502_and_504_failures() {
+        // 1. 400 Bad Request
+        {
+            let (mut client, server_task, _sd_tx, log_rx, _stats) =
+                spawn_proxy_client_pair(Timeouts::default()).await;
+            client.write_all(b"BAD\r\n\r\n").await.unwrap();
+            let mut raw = Vec::new();
+            client.read_to_end(&mut raw).await.unwrap();
+            server_task.await.unwrap().unwrap();
+
+            let entries: Vec<Entry> = log_rx.try_iter().collect();
+            assert_eq!(entries.len(), 1);
+            assert!(entries[0].is_terminal);
+            assert_eq!(entries[0].status, 400);
+            assert_eq!(entries[0].outcome, "bad_request");
+            assert_eq!(entries[0].host, "-");
+            assert_eq!(entries[0].bytes_out, raw.len() as u64);
+        }
+
+        // 2. 502 Bad Gateway (connect_failed)
+        {
+            let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let closed_port = closed.local_addr().unwrap().port();
+            drop(closed);
+
+            let (mut client, server_task, _sd_tx, log_rx, _stats) =
+                spawn_proxy_client_pair(Timeouts::default()).await;
+            let req = format!(
+                "GET http://127.0.0.1:{closed_port}/fail HTTP/1.1\r\nHost: 127.0.0.1:{closed_port}\r\n\r\n"
+            );
+            client.write_all(req.as_bytes()).await.unwrap();
+            let mut raw = Vec::new();
+            client.read_to_end(&mut raw).await.unwrap();
+            server_task.await.unwrap().unwrap();
+
+            let entries: Vec<Entry> = log_rx.try_iter().collect();
+            assert_eq!(entries.len(), 1);
+            assert!(entries[0].is_terminal);
+            assert_eq!(entries[0].status, 502);
+            assert_eq!(entries[0].outcome, "connect_failed");
+            assert_eq!(entries[0].host, "127.0.0.1");
+            assert_eq!(entries[0].port, closed_port);
+            assert!(entries[0].bytes_in > 0);
+            assert_eq!(entries[0].bytes_out, raw.len() as u64);
+        }
+
+        // 3. 504 Gateway Timeout (request_read timeout)
+        {
+            let timeouts = Timeouts {
+                request_read: std::time::Duration::from_millis(40),
+                ..Timeouts::default()
+            };
+            let (mut client, server_task, _sd_tx, log_rx, _stats) =
+                spawn_proxy_client_pair(timeouts).await;
+            client.write_all(b"GET http://example.com/").await.unwrap();
+            let mut raw = Vec::new();
+            client.read_to_end(&mut raw).await.unwrap();
+            server_task.await.unwrap().unwrap();
+
+            let entries: Vec<Entry> = log_rx.try_iter().collect();
+            assert_eq!(entries.len(), 1);
+            assert!(entries[0].is_terminal);
+            assert_eq!(entries[0].status, 504);
+            assert_eq!(entries[0].outcome, "timeout");
+            assert_eq!(entries[0].bytes_out, raw.len() as u64);
+        }
+    }
+
+    #[tokio::test]
+    async fn connection_stats_tracks_concurrent_peak_across_handlers() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (log_tx, _log_rx) = std::sync::mpsc::channel();
+        let (sd_tx, sd_rx) = watch::channel(false);
+        let stats = Arc::new(ConnectionStats::new());
+
+        let s1 = stats.clone();
+        let tx1 = log_tx.clone();
+        let rx1 = sd_rx.clone();
+        let s2 = stats.clone();
+        let tx2 = log_tx.clone();
+        let rx2 = sd_rx.clone();
+
+        let accept_task = tokio::spawn(async move {
+            let filter = Arc::new(FilterConfig::allow_all());
+            let (stream1, _) = listener.accept().await.unwrap();
+            let h1 = tokio::spawn(handle_client(
+                stream1,
+                tx1,
+                rx1,
+                Timeouts::default(),
+                s1,
+                filter.clone(),
+            ));
+            let (stream2, _) = listener.accept().await.unwrap();
+            let h2 = tokio::spawn(handle_client(
+                stream2,
+                tx2,
+                rx2,
+                Timeouts::default(),
+                s2,
+                filter,
+            ));
+            (h1, h2)
+        });
+
+        let c1 = TcpStream::connect(addr).await.unwrap();
+        let c2 = TcpStream::connect(addr).await.unwrap();
+        let (h1, h2) = accept_task.await.unwrap();
+
+        // Give both spawned tasks a moment to enter handle_client and increment active.
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        assert_eq!(stats.active(), 2);
+        assert_eq!(stats.peak(), 2);
+
+        drop(c1);
+        drop(c2);
+        let _ = sd_tx.send(true);
+        h1.await.unwrap().unwrap();
+        h2.await.unwrap().unwrap();
+
+        assert_eq!(stats.active(), 0);
+        assert_eq!(stats.peak(), 2);
+    }
+
+    #[test]
+    fn filter_resolved_addrs_rejects_when_any_ip_is_private_or_rule_blocked() {
+        let rules = crate::filter::FilterRules::parse("203.0.113.0/24\n").unwrap();
+        let cfg = crate::filter::FilterConfig {
+            rules,
+            block_private_ips: true,
+            connect_ports: crate::filter::ConnectPorts::Any,
+        };
+
+        // Mixed public + private IP (DNS rebinding / multi-A record) must be rejected.
+        let mixed: Vec<std::net::SocketAddr> = vec![
+            "93.184.216.34:443".parse().unwrap(),
+            "127.0.0.1:443".parse().unwrap(),
+        ];
+        assert!(matches!(
+            filter_resolved_addrs(mixed, &cfg),
+            Err(ProxyError::Forbidden(_))
+        ));
+
+        // Rule-blocked resolved IP must be rejected even if non-private.
+        let rule_blocked: Vec<std::net::SocketAddr> = vec!["203.0.113.42:80".parse().unwrap()];
+        assert!(matches!(
+            filter_resolved_addrs(rule_blocked, &cfg),
+            Err(ProxyError::Forbidden(_))
+        ));
+
+        // Clean public IP passes and preserves the resolved SocketAddr list.
+        let public: Vec<std::net::SocketAddr> = vec!["93.184.216.34:443".parse().unwrap()];
+        let allowed = filter_resolved_addrs(public.clone(), &cfg).unwrap();
+        assert_eq!(allowed, public);
+    }
+
+    #[tokio::test]
+    async fn handle_client_blocks_disallowed_connect_port_with_403_and_logs_blocked() {
+        let (mut client, server_task, _sd_tx, log_rx, _stats) =
+            spawn_proxy_client_pair_with_filter(
+                Timeouts::default(),
+                Arc::new(crate::filter::FilterConfig::default()),
+            )
+            .await;
+
+        client
+            .write_all(b"CONNECT example.com:22 HTTP/1.1\r\nHost: example.com:22\r\n\r\n")
+            .await
+            .unwrap();
+
+        let mut raw = Vec::new();
+        client.read_to_end(&mut raw).await.unwrap();
+        server_task.await.unwrap().unwrap();
+
+        let text = String::from_utf8(raw).unwrap();
+        assert!(
+            text.starts_with("HTTP/1.1 403 Forbidden\r\n"),
+            "unexpected response: {text}"
+        );
+        assert!(text.contains("Connection: close\r\n"));
+
+        let entries: Vec<Entry> = log_rx.try_iter().collect();
+        assert_eq!(entries.len(), 1);
+        assert!(entries[0].is_terminal);
+        assert_eq!(entries[0].status, 403);
+        assert_eq!(entries[0].outcome, "blocked");
+        assert_eq!(entries[0].protocol, "TLS");
+        assert_eq!(entries[0].port, 22);
+    }
+
+    #[tokio::test]
+    async fn handle_client_allows_configured_connect_port() {
+        let origin = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin_addr = origin.local_addr().unwrap();
+        let origin_task = tokio::spawn(async move {
+            let (mut sock, _) = origin.accept().await.unwrap();
+            let _ = sock.shutdown().await;
+        });
+
+        let filter = Arc::new(crate::filter::FilterConfig {
+            rules: crate::filter::FilterRules::default(),
+            block_private_ips: false,
+            connect_ports: crate::filter::ConnectPorts::parse(&origin_addr.port().to_string())
+                .unwrap(),
+        });
+        let (mut client, server_task, _sd_tx, log_rx, _stats) =
+            spawn_proxy_client_pair_with_filter(Timeouts::default(), filter).await;
+
+        let req = format!(
+            "CONNECT 127.0.0.1:{0} HTTP/1.1\r\nHost: 127.0.0.1:{0}\r\n\r\n",
+            origin_addr.port()
+        );
+        client.write_all(req.as_bytes()).await.unwrap();
+
+        let mut ack = [0u8; CONNECT_OK.len()];
+        client.read_exact(&mut ack).await.unwrap();
+        assert_eq!(&ack, CONNECT_OK);
+        let _ = client.shutdown().await;
+
+        origin_task.await.unwrap();
+        server_task.await.unwrap().unwrap();
+
+        let entries: Vec<Entry> = log_rx.try_iter().collect();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[1].outcome, "ok");
+    }
+
+    #[tokio::test]
+    async fn handle_client_blocks_rule_matched_http_and_connect_with_403() {
+        let rules = crate::filter::FilterRules::parse("blocked.test\n*.ads.example\n").unwrap();
+        let filter = Arc::new(crate::filter::FilterConfig {
+            rules,
+            block_private_ips: false,
+            connect_ports: crate::filter::ConnectPorts::default(),
+        });
+
+        // HTTP rule match
+        {
+            let (mut client, server_task, _sd_tx, log_rx, _stats) =
+                spawn_proxy_client_pair_with_filter(Timeouts::default(), filter.clone()).await;
+            client
+                .write_all(b"GET http://blocked.test/secret HTTP/1.1\r\nHost: blocked.test\r\n\r\n")
+                .await
+                .unwrap();
+
+            let mut raw = Vec::new();
+            client.read_to_end(&mut raw).await.unwrap();
+            server_task.await.unwrap().unwrap();
+
+            let text = String::from_utf8(raw).unwrap();
+            assert!(text.starts_with("HTTP/1.1 403 Forbidden\r\n"));
+
+            let entries: Vec<Entry> = log_rx.try_iter().collect();
+            assert_eq!(entries.len(), 1);
+            assert!(entries[0].is_terminal);
+            assert_eq!(entries[0].protocol, "HTTP");
+            assert_eq!(entries[0].status, 403);
+            assert_eq!(entries[0].outcome, "blocked");
+            assert_eq!(entries[0].host, "blocked.test");
+        }
+
+        // CONNECT wildcard match on allowed port 443
+        {
+            let (mut client, server_task, _sd_tx, log_rx, _stats) =
+                spawn_proxy_client_pair_with_filter(Timeouts::default(), filter).await;
+            client
+                .write_all(
+                    b"CONNECT sub.ads.example:443 HTTP/1.1\r\nHost: sub.ads.example:443\r\n\r\n",
+                )
+                .await
+                .unwrap();
+
+            let mut raw = Vec::new();
+            client.read_to_end(&mut raw).await.unwrap();
+            server_task.await.unwrap().unwrap();
+
+            let text = String::from_utf8(raw).unwrap();
+            assert!(text.starts_with("HTTP/1.1 403 Forbidden\r\n"));
+
+            let entries: Vec<Entry> = log_rx.try_iter().collect();
+            assert_eq!(entries.len(), 1);
+            assert!(entries[0].is_terminal);
+            assert_eq!(entries[0].protocol, "TLS");
+            assert_eq!(entries[0].status, 403);
+            assert_eq!(entries[0].outcome, "blocked");
+            assert_eq!(entries[0].host, "sub.ads.example");
+        }
+    }
+
+    #[tokio::test]
+    async fn handle_client_ssrf_blocks_private_ip_and_localhost_dns_resolution() {
+        let origin = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin_port = origin.local_addr().unwrap().port();
+        let filter = Arc::new(crate::filter::FilterConfig {
+            rules: crate::filter::FilterRules::default(),
+            block_private_ips: true,
+            connect_ports: crate::filter::ConnectPorts::Any,
+        });
+
+        // 1. Literal private IP target
+        {
+            let (mut client, server_task, _sd_tx, log_rx, _stats) =
+                spawn_proxy_client_pair_with_filter(Timeouts::default(), filter.clone()).await;
+            let req = format!(
+                "GET http://127.0.0.1:{origin_port}/admin HTTP/1.1\r\nHost: 127.0.0.1:{origin_port}\r\n\r\n"
+            );
+            client.write_all(req.as_bytes()).await.unwrap();
+
+            let mut raw = Vec::new();
+            client.read_to_end(&mut raw).await.unwrap();
+            server_task.await.unwrap().unwrap();
+
+            let text = String::from_utf8(raw).unwrap();
+            assert!(text.starts_with("HTTP/1.1 403 Forbidden\r\n"));
+
+            let entries: Vec<Entry> = log_rx.try_iter().collect();
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].status, 403);
+            assert_eq!(entries[0].outcome, "blocked");
+        }
+
+        // 2. Hostname resolving via DNS to loopback (`localhost`)
+        {
+            let (mut client, server_task, _sd_tx, log_rx, _stats) =
+                spawn_proxy_client_pair_with_filter(Timeouts::default(), filter).await;
+            let req = format!(
+                "GET http://localhost:{origin_port}/admin HTTP/1.1\r\nHost: localhost:{origin_port}\r\n\r\n"
+            );
+            client.write_all(req.as_bytes()).await.unwrap();
+
+            let mut raw = Vec::new();
+            client.read_to_end(&mut raw).await.unwrap();
+            server_task.await.unwrap().unwrap();
+
+            let text = String::from_utf8(raw).unwrap();
+            assert!(
+                text.starts_with("HTTP/1.1 403 Forbidden\r\n"),
+                "unexpected response for localhost SSRF: {text}"
+            );
+
+            let entries: Vec<Entry> = log_rx.try_iter().collect();
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].status, 403);
+            assert_eq!(entries[0].outcome, "blocked");
+        }
+
+        drop(origin);
     }
 }

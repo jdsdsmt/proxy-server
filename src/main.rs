@@ -1,14 +1,18 @@
 //! A forward HTTP proxy built from raw TCP sockets.
 //!
 //! The [`http`] module parses inbound requests and rebuilds them for the origin server.
+//! The [`filter`] module enforces CONNECT port allowlists, domain/IP blocklists, and SSRF protection.
 //! The [`proxy`] module runs one async task per client, relays bytes both ways, and logs results.
 //! The [`logger`] module writes log entries on a dedicated thread so proxy tasks never block on disk I/O.
 
+mod filter;
 mod http;
 mod logger;
 mod proxy;
 
-use crate::logger::LogSender;
+use crate::filter::{ConnectPorts, FilterConfig, FilterRules};
+use crate::logger::{ConnectionStats, LogSender};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::watch;
@@ -20,6 +24,9 @@ struct Config {
     port: u16,
     log: String,
     timeouts: proxy::Timeouts,
+    rules_file: Option<String>,
+    block_private_ips: bool,
+    connect_ports: ConnectPorts,
 }
 
 const USAGE: &str = "\
@@ -28,6 +35,8 @@ proxy-server — a forward HTTP proxy built from raw TCP sockets
 Usage:
   proxy-server [--host ADDR] [--port N] [--log FILE]
                [--connect-timeout SECS] [--idle-timeout SECS]
+               [--rules FILE] [--block-private-ips]
+               [--connect-ports PORTS|any]
 
 Defaults:
   --host             127.0.0.1
@@ -35,6 +44,12 @@ Defaults:
   --log              proxy.log
   --connect-timeout  10
   --idle-timeout     60
+  --connect-ports    443,8443
+
+Flags:
+  --rules FILE          Load domain/IP/CIDR blocklist rules (alias: --blocklist)
+  --block-private-ips   Block private, loopback, and link-local IPs (SSRF protection)
+  --connect-ports       Comma-separated allowed CONNECT ports, or 'any'
 
 To use it from a browser, set the HTTP proxy to:
   <this host> : <this port>
@@ -66,6 +81,9 @@ where
     let mut port: u16 = 8080;
     let mut log = "proxy.log".to_string();
     let mut timeouts = proxy::Timeouts::default();
+    let mut rules_file: Option<String> = None;
+    let mut block_private_ips = false;
+    let mut connect_ports = ConnectPorts::default();
 
     // Walk through CLI flags and override the default values.
     let mut args = args.into_iter();
@@ -89,6 +107,17 @@ where
             "--idle-timeout" => {
                 timeouts.idle_relay = parse_positive_secs("--idle-timeout", args.next())?;
             }
+            "--rules" | "--blocklist" => {
+                let path = args
+                    .next()
+                    .ok_or_else(|| format!("missing value for {arg}"))?;
+                rules_file = Some(path);
+            }
+            "--block-private-ips" => block_private_ips = true,
+            "--connect-ports" => {
+                let spec = args.next().ok_or("missing value for --connect-ports")?;
+                connect_ports = ConnectPorts::parse(&spec)?;
+            }
             other => return Err(format!("unknown argument: {other}\n\n{USAGE}")),
         }
     }
@@ -98,6 +127,22 @@ where
         port,
         log,
         timeouts,
+        rules_file,
+        block_private_ips,
+        connect_ports,
+    })
+}
+
+/// Build a [`FilterConfig`] from parsed CLI options, loading any `--rules` file.
+fn build_filter_config(cfg: &Config) -> Result<FilterConfig, String> {
+    let rules = match &cfg.rules_file {
+        Some(path) => FilterRules::from_file(Path::new(path))?,
+        None => FilterRules::default(),
+    };
+    Ok(FilterConfig {
+        rules,
+        block_private_ips: cfg.block_private_ips,
+        connect_ports: cfg.connect_ports.clone(),
     })
 }
 
@@ -112,9 +157,21 @@ async fn main() {
         }
     };
 
+    // Load filtering rules and SSRF / CONNECT-port policies before accepting sockets.
+    let filter = match build_filter_config(&cfg) {
+        Ok(filter) => Arc::new(filter),
+        Err(e) => {
+            eprintln!("{e}");
+            std::process::exit(2);
+        }
+    };
+
+    // Track active and peak connections across all tasks and surface them in analytics.
+    let stats = Arc::new(ConnectionStats::new());
+
     // Start the logger thread once and hand a sender to every connection.
-    // Joining the thread on shutdown flushes the log file cleanly.
-    let (log_tx, log_handle) = logger::spawn_logger(&cfg.log);
+    // Joining the thread on shutdown flushes the log file and writes the analytics summary.
+    let (log_tx, log_handle) = logger::spawn_logger(&cfg.log, stats.clone());
     let log_tx = Arc::new(log_tx);
 
     println!(
@@ -129,7 +186,7 @@ async fn main() {
     // Broadcast channel for graceful shutdown, so even a task spawned right as
     // Ctrl+C fires sees true without missing a wakeup.
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    let mut tasks = run(&cfg, log_tx.clone(), shutdown_rx).await;
+    let mut tasks = run(&cfg, log_tx.clone(), stats, filter, shutdown_rx).await;
 
     // Signal active tasks to stop, drop our log sender, and drain connections.
     let _ = shutdown_tx.send(true);
@@ -149,6 +206,8 @@ async fn main() {
 async fn run(
     cfg: &Config,
     log_tx: Arc<LogSender>,
+    stats: Arc<ConnectionStats>,
+    filter: Arc<FilterConfig>,
     shutdown_rx: watch::Receiver<bool>,
 ) -> JoinSet<()> {
     // Bind the listening TCP socket before starting the accept loop.
@@ -172,9 +231,18 @@ async fn run(
                         let tx = (*log_tx).clone();
                         let sd = shutdown_rx.clone();
                         let timeouts = cfg.timeouts;
+                        let conn_stats = stats.clone();
+                        let conn_filter = filter.clone();
                         tasks.spawn(async move {
-                            if let Err(e) =
-                                proxy::handle_client(stream, tx, sd, timeouts).await
+                            if let Err(e) = proxy::handle_client(
+                                stream,
+                                tx,
+                                sd,
+                                timeouts,
+                                conn_stats,
+                                conn_filter,
+                            )
+                            .await
                             {
                                 eprintln!("connection error: {e}");
                             }
@@ -269,5 +337,76 @@ mod tests {
             let res = parse_args_from(bad.into_iter().map(String::from));
             assert!(res.is_err());
         }
+    }
+
+    #[test]
+    fn parse_args_uses_default_filter_settings() {
+        let cfg = parse_args_from(std::iter::empty::<String>()).unwrap();
+        assert_eq!(cfg.rules_file, None);
+        assert!(!cfg.block_private_ips);
+        assert_eq!(cfg.connect_ports, filter::ConnectPorts::default());
+    }
+
+    #[test]
+    fn parse_args_accepts_rules_blocklist_ssrf_and_connect_ports() {
+        let args = [
+            "--rules",
+            "rules.txt",
+            "--block-private-ips",
+            "--connect-ports",
+            "443,8443,9443",
+        ]
+        .into_iter()
+        .map(String::from);
+        let cfg = parse_args_from(args).unwrap();
+        assert_eq!(cfg.rules_file.as_deref(), Some("rules.txt"));
+        assert!(cfg.block_private_ips);
+        assert!(cfg.connect_ports.is_allowed(9443));
+        assert!(!cfg.connect_ports.is_allowed(80));
+
+        let alias_args = ["--blocklist", "block.txt", "--connect-ports", "any"]
+            .into_iter()
+            .map(String::from);
+        let alias_cfg = parse_args_from(alias_args).unwrap();
+        assert_eq!(alias_cfg.rules_file.as_deref(), Some("block.txt"));
+        assert_eq!(alias_cfg.connect_ports, filter::ConnectPorts::Any);
+    }
+
+    #[test]
+    fn parse_args_rejects_invalid_filter_flags() {
+        for bad in [
+            vec!["--rules"],
+            vec!["--blocklist"],
+            vec!["--connect-ports"],
+            vec!["--connect-ports", "0"],
+            vec!["--connect-ports", "bad"],
+        ] {
+            let res = parse_args_from(bad.iter().copied().map(String::from));
+            assert!(res.is_err(), "expected error for {bad:?}");
+        }
+    }
+
+    #[test]
+    fn build_filter_config_loads_rules_file_and_propagates_flags() {
+        let mut path = std::env::temp_dir();
+        path.push(format!("proxy_main_test_{}.rules", std::process::id()));
+        std::fs::write(&path, "blocked.example\n").unwrap();
+
+        let cfg = parse_args_from([
+            "--rules".to_string(),
+            path.to_string_lossy().into_owned(),
+            "--block-private-ips".to_string(),
+            "--connect-ports".to_string(),
+            "443".to_string(),
+        ])
+        .unwrap();
+
+        let filter = build_filter_config(&cfg).unwrap();
+        let _ = std::fs::remove_file(&path);
+
+        assert!(filter.block_private_ips);
+        assert!(filter.is_connect_port_allowed(443));
+        assert!(!filter.is_connect_port_allowed(8443));
+        assert!(filter.check_target_host("blocked.example").is_some());
     }
 }
