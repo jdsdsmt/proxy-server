@@ -10,7 +10,7 @@ A concurrent HTTP/1.1 and HTTPS (`CONNECT`) forward proxy written from scratch i
 
 * **Concurrent Async I/O**: One Tokio task per client tracked in a `JoinSet` with continuous reaping and graceful `Ctrl+C` drain (`5s` timeout).
 * **HTTP/1.1 Forwarding and Chunked Bodies**: Rewrites absolute form URLs to origin form, strips hop by hop headers, decodes `Transfer-Encoding: chunked` requests into `Content-Length`, and blocks conflicting framing headers (`400 Bad Request`).
-* **HTTPS `CONNECT` Tunneling (Option B)**: Opens transparent bidirectional TCP tunnels (`200 Connection Established`) with half close propagation so TLS stays encrypted end to end between browser and origin.
+* **HTTPS `CONNECT` Tunneling**: Opens transparent bidirectional TCP tunnels (`200 Connection Established`) with half close propagation so TLS stays encrypted end to end between browser and origin.
 * **Filtering and SSRF Defense**: Enforces `CONNECT` port allowlists (`443,8443` default), domain, wildcard, suffix, IP, and CIDR blocklists (`--rules`), optional private IP SSRF blocking (`--block-private-ips`), and DNS pinning.
 * **Timeouts and Error Responses**: Bounds request reads (`15s`), DNS and connect (`10s`), and idle relay reads (`60s`), returning explicit `400`, `403`, `502`, or `504` responses.
 * **Async Telemetry and Analytics**: Pushes log records over `std::sync::mpsc` to a dedicated writer thread and outputs periodic (`60s`) and shutdown Traffic Analytics summaries.
@@ -58,7 +58,7 @@ flowchart TD
 
 ## Key Behavior and Design Notes
 
-* **Encryption Model (Option B)**: Client to proxy uses plain TCP, while HTTPS requests use `CONNECT` so TLS handshakes and payloads remain encrypted end to end without MITM certificates.
+* **Encryption Model**: Client to proxy uses plain TCP, while HTTPS requests use `CONNECT` so TLS handshakes and payloads remain encrypted end to end without MITM certificates.
 * **Windows `SO_REUSEADDR` Omission**: Uses `tokio::net::TcpListener::bind` without `SO_REUSEADDR`, preventing local socket hijacking on Windows.
 * **DNS Pinning and Smuggling Defense**: Resolves DNS once, rejects the connection if *any* returned IP matches `--rules` or `--block-private-ips` (including IPv4 mapped IPv6), and dials the validated `SocketAddr` directly. Rejects requests containing both `Transfer-Encoding` and `Content-Length`.
 * **Telemetry Line Format**:
@@ -119,5 +119,5 @@ Ignores blank lines and `#` comments (see [rules.example](rules.example)):
 
 * **No Direct HTTP Keep Alive**: `Connection: close` is forced on plain HTTP requests (does not affect `CONNECT` tunnels, which support HTTP/1.1 keep alive and HTTP/2 end to end).
 * **1 MiB Direct HTTP Request Cap**: Direct HTTP headers and `Content-Length` or chunked request bodies buffer up to `1 MiB` (`CONNECT` tunnels stream unbounded data).
-* **Plain TCP Client Leg (Option B)**: `CONNECT host:port` metadata and plain `http://` traffic are unencrypted between client and proxy (Option A `tokio-rustls` client to proxy TLS deferred).
+* **Plain TCP Client Leg**: `CONNECT host:port` metadata and plain `http://` traffic are unencrypted between client and proxy (`tokio-rustls` client to proxy TLS deferred).
 * **No Caching, MITM, or Unix `SIGTERM`**: Intentionally omitted for simplicity and stability (`Ctrl+C` handles graceful shutdown).
