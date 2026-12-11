@@ -462,9 +462,11 @@ where
             }
         }
     } else {
-        // For direct HTTP the request was already sent, so drop the unused upload halves.
+        // Keep `origin_write` alive until the response finishes: Tokio's
+        // `OwnedWriteHalf::drop` calls `shutdown(Write)` (TCP FIN), which causes
+        // reverse proxies like AWS ALB/Nginx to abort before replying.
         drop(client_read);
-        drop(origin_write);
+        let _keep_origin_write = origin_write;
 
         // Wait for the origin response to finish, or abort on shutdown.
         tokio::select! {
@@ -875,6 +877,57 @@ mod tests {
         assert_eq!(result.status, 200);
         assert_eq!(result.bytes_out, received.len() as u64);
         assert_eq!(received, b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello");
+    }
+
+    /// Direct HTTP must NOT drop/half-close `origin_write` before the origin finishes
+    /// replying, otherwise reverse proxies (AWS ALB, Nginx) treat the premature FIN
+    /// as a client disconnect.
+    #[tokio::test]
+    async fn relay_halves_keeps_origin_write_open_until_direct_http_response_finishes() {
+        let (client_proxy_side, mut client_peer) = tokio::io::duplex(4096);
+        let (origin_proxy_side, mut origin_peer) = tokio::io::duplex(4096);
+        let (client_read, client_write) = tokio::io::split(client_proxy_side);
+        let (origin_read, origin_write) = tokio::io::split(origin_proxy_side);
+        let (_sd_tx, sd_rx) = watch::channel(false);
+
+        let origin_srv = tokio::spawn(async move {
+            let mut tmp = [0u8; 8];
+            let premature_eof =
+                tokio::time::timeout(std::time::Duration::from_millis(30), origin_peer.read(&mut tmp))
+                    .await;
+            assert!(
+                premature_eof.is_err(),
+                "origin saw premature EOF/FIN before responding: {premature_eof:?}"
+            );
+
+            origin_peer
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                .await
+                .unwrap();
+            let _ = origin_peer.shutdown().await;
+        });
+
+        let client_read_task = tokio::spawn(async move {
+            let mut buf = Vec::new();
+            client_peer.read_to_end(&mut buf).await.unwrap();
+            buf
+        });
+
+        let result = relay_halves(
+            origin_read,
+            origin_write,
+            client_read,
+            client_write,
+            false,
+            sd_rx,
+            IDLE_RELAY_TIMEOUT,
+        )
+        .await;
+        let received = client_read_task.await.unwrap();
+        origin_srv.await.unwrap();
+
+        assert_eq!(result.status, 200);
+        assert_eq!(received, b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
     }
 
     /// Verify `relay_halves` aborts an idle CONNECT relay promptly when
