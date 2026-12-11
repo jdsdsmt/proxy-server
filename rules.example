@@ -1,0 +1,20 @@
+# Example blocklist rules for proxy-server (--rules rules.example)
+# Blank lines and '#' comments (full-line or inline) are ignored.
+
+# Exact hostnames (case-insensitive; example.org is a live site blocked for demo)
+example.org
+telemetry.example.com # inline comment
+
+# Wildcard subdomains (matches subdomains only, e.g. ad.doubleclick.net)
+*.doubleclick.net
+
+# Leading-dot domain suffix (matches apex domain and all subdomains)
+.ads.example.net
+
+# Exact IPv4 / IPv6 addresses
+9.9.9.9
+2001:db8::42
+
+# IPv4 / IPv6 CIDR ranges (8.8.8.0/24 blocks 8.8.8.8 and dns.google via DNS-pinning)
+8.8.8.0/24
+fc00::/7
